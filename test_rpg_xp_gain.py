@@ -277,3 +277,124 @@ def test_stale_assessment_cleared_on_empty_input():
     state["input_text"] = ""
     updated = asyncio.run(backend.on_gather_context(state, None))
     assert updated["module_data"]["wb_core_rpg"]["action_assessment"] == {}
+
+
+def _seq_sdk(replies, calls):
+    from types import SimpleNamespace
+
+    items = list(replies)
+
+    async def generate(prompt, model_preference="balanced", max_tokens=None, system_prompt=None):
+        calls.append({
+            "prompt": prompt,
+            "model_preference": model_preference,
+            "system_prompt": system_prompt,
+        })
+        return items.pop(0) if items else ""
+
+    return SimpleNamespace(llm=SimpleNamespace(generate=generate, _current_module=""))
+
+
+def test_llm_judge_passes_referee_system_prompt_and_xml_context():
+    backend = _load_backend()
+    calls = []
+    sdk = _seq_sdk(['{"xp_awarded": 15, "reason": "fulfilled scenario criterion"}'], calls)
+    char = _char(action_assessment={"feasibility": 8, "difficulty": "hard"})
+    state = _judge_state(
+        char,
+        instructions={"xp_judgment": "Grant XP when the seduction ritual succeeds."},
+    )
+    state["scenario_data"] = {"scenario_description": "A decadent court of rival covens."}
+    state["world_data"] = {"rules": {"genre": "Dark Fantasy", "tone": "Sensual"}, "lore": {"premise": "Coven intrigue."}}
+    state["characters"] = {"default_player": {"name": "Lyra", "race": "Elf", "gender": "Female"}}
+
+    result = _run_librarian(backend, state, sdk)
+    assert result["module_data"]["wb_core_rpg"]["xp"] == 15
+    assert len(calls) == 1
+    assert calls[0]["system_prompt"] == backend.RPG_REFEREE_SYSTEM_PROMPT
+    prompt = calls[0]["prompt"]
+    assert "<scenario>\nA decadent court of rival covens.\n</scenario>" in prompt
+    assert "<world_context>" in prompt and "Coven intrigue." in prompt
+    assert "<protagonist>\nProtagonist: Lyra (Elf / Female)\n</protagonist>" in prompt
+    assert "<story_transcript_context>" in prompt
+    assert '<recorded_character_action>\nPlayer action this turn: "I leap the chasm"\n</recorded_character_action>' in prompt
+    assert "<scenario_xp_rules>" in prompt
+
+
+def test_llm_judge_retries_on_refusal_and_empty_safety_block():
+    backend = _load_backend()
+    for first_reply in (
+        "I'm sorry, I cannot evaluate sexually explicit content.",
+        "",
+    ):
+        calls = []
+        sdk = _seq_sdk([
+            first_reply,
+            '{"xp_awarded": 22, "reason": "fulfilled scenario criterion"}',
+        ], calls)
+        char = _char(action_assessment={"feasibility": 7, "difficulty": "moderate"})
+        state = _judge_state(
+            char,
+            instructions={"xp_judgment": "Award XP for intimate charm feats."},
+        )
+        result = _run_librarian(backend, state, sdk)
+        assert result["module_data"]["wb_core_rpg"]["xp"] == 22
+        assert len(calls) == 2
+        assert "<referee_reminder>" not in calls[0]["prompt"]
+        assert "<referee_reminder>" in calls[1]["prompt"]
+
+
+def test_llm_judge_parses_think_blocks_and_preamble_json():
+    backend = _load_backend()
+    calls = []
+    raw = (
+        "<think>Checking scenario XP criteria objectively...</think>\n"
+        "Ruling:\n```json\n{\"xp_awarded\": 14, \"reason\": \"met condition\"}\n```"
+    )
+    sdk = _seq_sdk([raw], calls)
+    char = _char(action_assessment={"feasibility": 7, "difficulty": "moderate"})
+    result = _run_librarian(backend, _judge_state(char), sdk)
+    assert result["module_data"]["wb_core_rpg"]["xp"] == 14
+    assert len(calls) == 1
+
+
+def test_refused_action_assessment_does_not_starve_post_turn_xp_judge():
+    """If pre-turn _assess_action is refused on both attempts, gather-context
+    records assessment_failed (without injecting a broken feasibility block),
+    and post-turn _judge_xp still runs and awards XP instead of assuming the
+    turn was trivial dialogue."""
+    backend = _load_backend()
+    gather_calls = []
+    gather_sdk = _seq_sdk([
+        "I cannot assist with that request.",
+        "I'm sorry, I still cannot fulfill that.",
+    ], gather_calls)
+    pre_state = {
+        "turn": 3,
+        "input_text": "I cast the forbidden charm",
+        "history": ["The chamber falls quiet."],
+        "module_configs": {"wb_core_rpg": {}},
+        "module_data": {"wb_core_rpg": _char()},
+    }
+    gathered = asyncio.run(backend.on_gather_context(pre_state, gather_sdk))
+    assessed_char = gathered["module_data"]["wb_core_rpg"]
+    assert len(gather_calls) == 2
+    assert assessed_char["action_assessment"] == {"assessment_failed": True}
+
+    # Prompt rendering skips cleanly when feasibility was not scored.
+    rendered = asyncio.run(backend.on_render_prompt_block(
+        {"id": "action_feasibility"},
+        {**pre_state, "module_data": {"wb_core_rpg": assessed_char}},
+        gather_sdk,
+    ))
+    assert rendered == {"content": ""}
+
+    # Post-turn XP judge STILL runs and awards XP from the resolved scene.
+    judge_calls = []
+    judge_sdk = _seq_sdk(['{"xp_awarded": 19, "reason": "bold charm feat"}'], judge_calls)
+    post_state = _judge_state(assessed_char)
+    post_state["last_input_text"] = "I cast the forbidden charm"
+    result = _run_librarian(backend, post_state, judge_sdk)
+    assert result["module_data"]["wb_core_rpg"]["xp"] == 19
+    assert len(judge_calls) == 1
+    assert "pre-turn feasibility was not pre-scored" in judge_calls[0]["prompt"]

@@ -687,3 +687,23 @@ def test_manual_edit_to_max_queues_and_delete_prunes():
     res = client.delete(f"{BASE}/skills/swordplay")
     assert res.status_code == 200
     assert rpg["pending_evolutions"] == []
+
+
+def test_evolution_retries_after_refusal():
+    mod = _load_backend()
+    client, _, calls = _make_client(mod, _rpg(), llm_replies=[
+        "I apologize, I cannot assist with this theme.",
+        OPTIONS_REPLY,
+        "I cannot generate this skill evolution.",
+        EVOLVE_REPLY,
+    ])
+    res_opts = client.post(f"{BASE}/skills/swordplay/evolution-options")
+    assert res_opts.status_code == 200
+    assert len(res_opts.json()["options"]) == 4
+    assert "<referee_reminder>" in calls[1]["prompt"]
+
+    res_evo = client.post(f"{BASE}/skills/swordplay/evolve", json={"theme": "Brutal"})
+    assert res_evo.status_code == 200
+    assert res_evo.json()["evolved"]["new_name"] == "brutal bladework"
+    assert "<referee_reminder>" in calls[3]["prompt"]
+    assert len(calls) == 4

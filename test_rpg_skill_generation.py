@@ -875,3 +875,108 @@ def test_levelup_strength_ten_skill_is_immediately_evolvable():
     assert res.status_code == 200
     pending = res.json()["pending_evolutions"]
     assert any(e["skill"] == "ember feint" for e in pending)
+
+
+# ---------------------------------------------------------------------------
+# anti-refusal framing, system_prompt separation, and clinical retry
+# ---------------------------------------------------------------------------
+
+def _make_sys_client(mod, rpg, llm_replies=None, config=None):
+    calls = []
+    replies = list(llm_replies or [])
+
+    async def generate(prompt, model_preference="balanced", max_tokens=None, system_prompt=None):
+        calls.append({
+            "prompt": prompt,
+            "model_preference": model_preference,
+            "system_prompt": system_prompt,
+        })
+        return replies.pop(0) if replies else ""
+
+    llm = SimpleNamespace(generate=generate, _current_module="")
+    session_manager = SimpleNamespace(
+        active_save_id="save1",
+        state={
+            "turn": 9,
+            "scenario_data": {"scenario_description": "A decadent enchanted academy."},
+            "characters": {"default_player": {"name": "Vael", "race": "Human", "gender": "Male"}},
+            "world_data": {"rules": {"genre": "Fantasy", "tone": "Sensual"}, "lore": {"premise": "Arcane allure."}},
+            "story_style": {"themes": "temptation", "tags": "romance"},
+            "history": ["Recent intimate scene."],
+            "module_configs": {"wb_core_rpg": config or {}},
+            "module_data": {"wb_core_rpg": rpg},
+        },
+        save_manager=SimpleNamespace(save_turn=lambda *a: None),
+    )
+    engine = SimpleNamespace(sdk=SimpleNamespace(llm=llm))
+    mod.set_services({"session_manager": session_manager, "engine": engine, "settings": None})
+    app = FastAPI()
+    app.include_router(mod.get_router(), prefix=BASE)
+    return TestClient(app), calls
+
+
+def test_wizard_retries_on_refusal_and_sends_skill_system_prompt():
+    mod = _load_backend()
+    _fix_roll(mod, 7)
+    client, calls = _make_sys_client(mod, _rpg(), llm_replies=[
+        "I'm sorry, I can't assist with generating abilities for explicit themes.",
+        CATEGORIES_REPLY,
+        "I cannot create skills for this category.",
+        "<think>Designing mechanical RPG skills...</think>\n" + _options_reply(_P0_NAMES + ["Extra Buffer Skill"]),
+        "",
+        REFINE_REPLY,
+    ])
+
+    res_cat = client.post(f"{BASE}/skills/wizard/categories")
+    assert res_cat.status_code == 200
+    assert len(res_cat.json()["categories"]) == 10
+    assert calls[0]["system_prompt"] == mod.RPG_SKILL_SYSTEM_PROMPT
+    assert "<scenario>\nA decadent enchanted academy.\n</scenario>" in calls[0]["prompt"]
+    assert "<protagonist>\nProtagonist: Vael (Human / Male)\n</protagonist>" in calls[0]["prompt"]
+    assert "<referee_reminder>" in calls[1]["prompt"]
+
+    res_opt = client.post(f"{BASE}/skills/wizard/options", json={"menu": "Allure Arts", "page": 0})
+    assert res_opt.status_code == 200
+    # Extra 6th skill clamped cleanly to 5 after stripping <think>.
+    assert [s["name"] for s in res_opt.json()["skills"]] == _P0_NAMES
+    assert "<referee_reminder>" in calls[3]["prompt"]
+
+    res_ref = client.post(f"{BASE}/skills/wizard/refine", json={"name": "Ember Feint"})
+    assert res_ref.status_code == 200
+    assert res_ref.json()["skill"]["name"] == "Ember Feint"
+    assert "<referee_reminder>" in calls[5]["prompt"]
+    assert len(calls) == 6
+
+
+def test_wizard_double_refusal_reports_refusal_in_502():
+    mod = _load_backend()
+    client, calls = _make_sys_client(mod, _rpg(), llm_replies=[
+        "I'm sorry, I cannot help with that.",
+        "I must decline this request.",
+    ])
+    res = client.post(f"{BASE}/skills/wizard/categories")
+    assert res.status_code == 502
+    assert "refused" in res.json()["detail"].lower()
+    assert len(calls) == 2
+
+
+def test_simple_completion_strips_leading_think_blocks(monkeypatch):
+    import backend.engine.llm as llm_module
+
+    async def fake_acompletion(**kwargs):
+        msg = SimpleNamespace(
+            content='<think>Evaluating mechanics...</think>\n{"ok": true}',
+            reasoning_content="",
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+            usage=SimpleNamespace(to_dict=lambda: {"prompt_tokens": 8, "completion_tokens": 4}),
+        )
+
+    monkeypatch.setattr(llm_module, "acompletion", fake_acompletion)
+    svc = llm_module.LLMService(mode="live")
+    content, reasoning = asyncio.run(
+        svc.simple_completion([{"role": "user", "content": "hi"}], return_reasoning=True)
+    )
+    assert content == '{"ok": true}'
+    assert reasoning == "Evaluating mechanics..."

@@ -4,7 +4,7 @@
   "version": "1.9.1",
   "dependencies": [],
   "consumes": {
-    "state": ["input_text", "last_input_text", "turn", "history", "story_style"],
+    "state": ["input_text", "last_input_text", "turn", "history", "story_style", "characters", "scenario_data"],
     "module_data": ["wb_time_tracker", "wb_plot_director"],
     "module_configs": [],
     "world_data": true

@@ -2,6 +2,7 @@
 import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+import inspect
 import json
 import math
 import os
@@ -372,12 +373,23 @@ async def ask(sdk, state, questions, module, step):
     return await decide(state, questions, module=module, step=step)
 
 
-async def fallback_generate(sdk, decision, prompt, preference):
+async def fallback_generate(sdk, decision, prompt, preference, system_prompt=None):
     await decision.finish("fallback", decision.reason or "uncertain or unsupported decision")
     context = {"decision_parent_id": decision.call_id, "module_source": decision.module,
                "step": decision.step + (":generation" if decision.outcome == "accepted" else ":fallback")} if decision.call_id else None
     token = FALLBACK_CONTEXT.set(context)
     try:
-        return await sdk.llm.generate(prompt, model_preference=preference)
+        gen = sdk.llm.generate
+        if system_prompt:
+            try:
+                params = inspect.signature(gen).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "system_prompt" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                return await gen(prompt, model_preference=preference, system_prompt=system_prompt)
+            return await gen(f"{system_prompt}\n\n{prompt}", model_preference=preference)
+        return await gen(prompt, model_preference=preference)
     finally:
         FALLBACK_CONTEXT.reset(token)

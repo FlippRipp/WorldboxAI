@@ -676,6 +676,7 @@ class LLMService:
             message = response.choices[0].message
             content = message.content or ""
             reasoning = getattr(message, 'reasoning_content', '') or ''
+            content, reasoning = _split_think(content, reasoning)
             usage = self._extract_usage(response)
             _llm_log_res("simple_completion", content, usage, response.choices[0].finish_reason)
 
