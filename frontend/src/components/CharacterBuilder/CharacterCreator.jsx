@@ -5,6 +5,7 @@ import { useBackTrap } from '../../hooks/useBackNavigation';
 import CharacterModuleForm from './CharacterModuleForm';
 import ModuleTogglePanel from '../shared/ModuleTogglePanel';
 import ModuleInline from '../shared/ModuleInline';
+import EditorAgentDrawer, { clearAgentChatStorage } from '../shared/EditorAgentDrawer';
 
 // The in-progress form for a NEW character, mirrored to localStorage so it
 // survives Android killing the backgrounded PWA (relaunching is a full
@@ -49,10 +50,7 @@ export default function CharacterCreator({ onBack, onSaved, editCharacterId, ini
   const [modules, setModules] = useState([]);
   const [moduleDefaults, setModuleDefaults] = useState({});
   const [loading, setLoading] = useState(false);
-  const [generatingName, setGeneratingName] = useState(false);
-  const [generatingRace, setGeneratingRace] = useState(false);
-  const [generatingAppearance, setGeneratingAppearance] = useState(false);
-  const [generatingStats, setGeneratingStats] = useState(false);
+  const [agentOpen, setAgentOpen] = useState(false);
 
   // Generic generation context contributed by modules (e.g. wb_worldgen reports
   // { world_id }). Merged from each enabled module's character_context widget.
@@ -110,10 +108,14 @@ export default function CharacterCreator({ onBack, onSaved, editCharacterId, ini
   // Backing out of an existing character's edit must not clear an unrelated
   // new-character draft.
   const clearDraft = () => {
-    if (!editCharacterId) storage.removeItem(DRAFT_KEY);
+    if (!editCharacterId) {
+      storage.removeItem(DRAFT_KEY);
+      clearAgentChatStorage('wb_agent_chat:character:new');
+    }
   };
 
   const handleBack = () => {
+    setAgentOpen(false);
     clearDraft();
     onBack?.();
   };
@@ -161,93 +163,6 @@ export default function CharacterCreator({ onBack, onSaved, editCharacterId, ini
       .catch(() => {});
   }, [JSON.stringify(moduleContext), editCharacterId]);
 
-  const handleGenerateName = async () => {
-    setGeneratingName(true);
-    try {
-      const result = await api.generateCharacterName({
-        context: moduleContext,
-        gender,
-        race,
-      });
-      setName(result.name || '');
-    } catch (e) {
-      alert('Failed to generate name: ' + e.message);
-    } finally {
-      setGeneratingName(false);
-    }
-  };
-
-  const handleGenerateRace = async () => {
-    setGeneratingRace(true);
-    try {
-      const result = await api.generateCharacterRace({
-        context: moduleContext,
-        gender,
-      });
-      setRace(result.race || '');
-    } catch (e) {
-      alert('Failed to generate race: ' + e.message);
-    } finally {
-      setGeneratingRace(false);
-    }
-  };
-
-  const handleGenerateAppearance = async () => {
-    if (!shortAppearance.trim()) return;
-    setGeneratingAppearance(true);
-    try {
-      const result = await api.generateCharacterAppearance({
-        short_description: shortAppearance,
-        context: moduleContext,
-        gender,
-        race,
-        name,
-      });
-      setFullAppearance(result.full_appearance || '');
-    } catch (e) {
-      alert('Failed to generate appearance: ' + e.message);
-    } finally {
-      setGeneratingAppearance(false);
-    }
-  };
-
-  const handleGenerateStats = async () => {
-    if (!concept.trim()) return;
-    setGeneratingStats(true);
-    try {
-      const result = await api.generateCharacterStats({
-        concept: concept.trim(),
-        context: moduleContext,
-        gender,
-        race,
-        name,
-        short_appearance: shortAppearance,
-        full_appearance: fullAppearance,
-      });
-      const vit = result.stats?.vitality ?? 10;
-      const maxHp = vit * 7 + 2;
-      setModuleData(prev => ({
-        ...prev,
-        wb_core_rpg: {
-          stats: result.stats || {},
-          skills: result.skills || {},
-          backstory: result.backstory || '',
-          level: 1,
-          xp: 0,
-          hp: maxHp,
-          max_hp: maxHp,
-        },
-      }));
-      if (result.backstory) {
-        setBackstory(result.backstory);
-      }
-    } catch (e) {
-      alert('Failed to generate stats: ' + e.message);
-    } finally {
-      setGeneratingStats(false);
-    }
-  };
-
   const handleSave = async () => {
     if (!name.trim()) {
       alert('Please enter a name for your character.');
@@ -283,8 +198,44 @@ export default function CharacterCreator({ onBack, onSaved, editCharacterId, ini
 
   const characterModules = modules.filter(m => m.has_character_creation && enabledModules.has(m.id));
 
+  const characterAgentDraft = {
+    name,
+    gender,
+    race,
+    short_appearance: shortAppearance,
+    full_appearance: fullAppearance,
+    concept,
+    backstory,
+    enabled_modules: Array.from(enabledModules),
+    module_context: moduleContext || {},
+    module_data: moduleData || {},
+  };
+
+  const applyCharacterAgentDraft = (nextDraft) => {
+    if (!nextDraft) return;
+    if (nextDraft.name !== undefined) setName(nextDraft.name);
+    if (nextDraft.gender !== undefined) setGender(nextDraft.gender);
+    if (nextDraft.race !== undefined) setRace(nextDraft.race);
+    if (nextDraft.short_appearance !== undefined) setShortAppearance(nextDraft.short_appearance);
+    if (nextDraft.full_appearance !== undefined) setFullAppearance(nextDraft.full_appearance);
+    if (nextDraft.concept !== undefined) setConcept(nextDraft.concept);
+    if (nextDraft.backstory !== undefined) setBackstory(nextDraft.backstory);
+    if (Array.isArray(nextDraft.enabled_modules)) {
+      setEnabledModules(new Set(nextDraft.enabled_modules));
+    }
+    if (nextDraft.module_context !== undefined) {
+      setModuleContext(nextDraft.module_context || {});
+    }
+    if (nextDraft.module_data !== undefined) {
+      setModuleData(nextDraft.module_data || {});
+      if (nextDraft.backstory === undefined && nextDraft.module_data?.wb_core_rpg?.backstory !== undefined) {
+        setBackstory(nextDraft.module_data.wb_core_rpg.backstory);
+      }
+    }
+  };
+
   return (
-    <div className="min-h-dvh bg-gradient-to-br from-gray-950 via-gray-900 to-gray-950 flex flex-col p-4 sm:p-6">
+    <div className={`min-h-dvh bg-gradient-to-br from-gray-950 via-gray-900 to-gray-950 flex flex-col p-4 sm:p-6 transition-all ${agentOpen ? 'lg:pr-[460px] xl:pr-[500px]' : ''}`}>
       <div className="w-full max-w-2xl mx-auto space-y-5 sm:space-y-6">
         <div className="flex items-center justify-between gap-2">
           <button
@@ -297,6 +248,19 @@ export default function CharacterCreator({ onBack, onSaved, editCharacterId, ini
             Back
           </button>
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setAgentOpen((v) => !v)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-sm transition-colors shrink-0 ${
+                agentOpen
+                  ? 'border-purple-500 bg-purple-900/40 text-purple-200'
+                  : 'border-gray-700 bg-gray-800 hover:bg-gray-700 text-gray-300'
+              }`}
+              title="Open conversational Agent to discuss and edit character fields"
+            >
+              <span>💬</span>
+              <span>Agent</span>
+            </button>
             <ModuleTogglePanel
               modules={modules.filter(m => m.has_character_creation || m.character_context)}
               enabled={enabledModules}
@@ -311,7 +275,7 @@ export default function CharacterCreator({ onBack, onSaved, editCharacterId, ini
 
         {/* Generation-context widgets contributed by enabled modules (e.g.
             wb_worldgen's world picker). Each reports a context fragment that is
-            merged into moduleContext and threaded into the generate calls. */}
+            merged into moduleContext and threaded into the editor. */}
         {modules
           .filter((m) => m.character_context && enabledModules.has(m.id))
           .map((m) => (
@@ -344,49 +308,25 @@ export default function CharacterCreator({ onBack, onSaved, editCharacterId, ini
               <label className="block text-sm font-medium text-gray-400 mb-1">
                 Race <span className="text-gray-600 text-xs">(optional)</span>
               </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={race}
-                  onChange={(e) => setRace(e.target.value)}
-                  placeholder="e.g. elf, dwarf, human..."
-                  className="flex-1 min-w-0 bg-gray-900 border border-gray-700 rounded-lg px-4 py-2.5 text-gray-200 focus:border-purple-500 focus:outline-none"
-                />
-                <button
-                  onClick={handleGenerateRace}
-                  disabled={generatingRace}
-                  className="min-h-11 px-4 py-2 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 rounded-lg text-sm font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                >
-                  {generatingRace && (
-                    <span className="inline-block w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                  )}
-                  {generatingRace ? '...' : 'Generate'}
-                </button>
-              </div>
+              <input
+                type="text"
+                value={race}
+                onChange={(e) => setRace(e.target.value)}
+                placeholder="e.g. elf, dwarf, human..."
+                className="w-full min-w-0 bg-gray-900 border border-gray-700 rounded-lg px-4 py-2.5 text-gray-200 focus:border-purple-500 focus:outline-none"
+              />
             </div>
           </div>
 
           <div>
             <label className="block text-sm font-medium text-gray-400 mb-1">Name</label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Enter a name or generate one..."
-                className="flex-1 min-w-0 bg-gray-900 border border-gray-700 rounded-lg px-4 py-2.5 text-gray-200 focus:border-purple-500 focus:outline-none"
-              />
-              <button
-                onClick={handleGenerateName}
-                disabled={generatingName}
-                className="min-h-11 px-4 py-2 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 rounded-lg text-sm font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
-              >
-                {generatingName && (
-                  <span className="inline-block w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                )}
-                {generatingName ? '...' : 'Generate'}
-              </button>
-            </div>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Enter a name or ask the Agent to propose one..."
+              className="w-full min-w-0 bg-gray-900 border border-gray-700 rounded-lg px-4 py-2.5 text-gray-200 focus:border-purple-500 focus:outline-none"
+            />
           </div>
         </div>
 
@@ -399,78 +339,48 @@ export default function CharacterCreator({ onBack, onSaved, editCharacterId, ini
               value={shortAppearance}
               onChange={(e) => setShortAppearance(e.target.value)}
               placeholder="e.g. tall elf with silver hair and piercing green eyes, always wears a dark cloak..."
-              disabled={generatingAppearance}
             />
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              onClick={handleGenerateAppearance}
-              disabled={generatingAppearance || !shortAppearance.trim()}
-              className="px-4 py-2 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 rounded-lg text-sm font-medium transition-colors flex items-center gap-1.5"
-            >
-              {generatingAppearance && (
-                <span className="inline-block w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-              )}
-              Generate Full Appearance
-            </button>
+          <div>
+            <label className="block text-sm font-medium text-gray-400 mb-1">Full Appearance</label>
+            <AutoTextarea
+              value={fullAppearance}
+              onChange={(e) => setFullAppearance(e.target.value)}
+              minRows={4}
+              placeholder="Detailed physical appearance — write manually or ask the Agent to expand your short description..."
+            />
           </div>
-
-          {fullAppearance && (
-            <div>
-              <label className="block text-sm font-medium text-gray-400 mb-1">Full Appearance</label>
-              <AutoTextarea
-                value={fullAppearance}
-                onChange={(e) => setFullAppearance(e.target.value)}
-                minRows={4}
-                placeholder="Full appearance description will appear here..."
-              />
-            </div>
-          )}
         </div>
 
         {characterModules.length > 0 && (
           <>
             <div className="bg-gray-800/60 border border-gray-700 rounded-xl p-4 sm:p-6 space-y-4">
               <h3 className="text-lg font-semibold text-gray-200">Character Concept</h3>
-              <p className="text-xs text-gray-500">Describe who your character is and what they are capable of. The AI will generate stats, skills, and a polished backstory.</p>
+              <p className="text-xs text-gray-500">Describe who your character is and what they are capable of. Edit fields below manually or chat with the Agent to build stats, skills, and backstory.</p>
 
               <AutoTextarea
                 value={concept}
                 onChange={(e) => setConcept(e.target.value)}
                 placeholder="e.g. A grizzled war veteran who relies on brute force and intimidation, but struggled with book learning. Years on the battlefield made them tough but wary of strangers..."
-                disabled={generatingStats}
                 minRows={3}
               />
 
-              <button
-                onClick={handleGenerateStats}
-                disabled={generatingStats || !concept.trim()}
-                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 rounded-lg text-sm font-medium transition-colors flex items-center gap-1.5"
-              >
-                {generatingStats && (
-                  <span className="inline-block w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                )}
-                {generatingStats ? 'Generating...' : 'Generate Stats & Skills'}
-              </button>
-
-              {backstory && (
-                <div>
-                  <label className="block text-sm font-medium text-gray-400 mb-1">AI Backstory</label>
-                  <AutoTextarea
-                    value={backstory}
-                    onChange={(e) => {
-                      setBackstory(e.target.value);
-                      setModuleData(prev => ({
-                        ...prev,
-                        wb_core_rpg: { ...prev.wb_core_rpg, backstory: e.target.value },
-                      }));
-                    }}
-                    minRows={3}
-                    placeholder="Backstory will appear here..."
-                  />
-                </div>
-              )}
+              <div>
+                <label className="block text-sm font-medium text-gray-400 mb-1">Backstory</label>
+                <AutoTextarea
+                  value={backstory}
+                  onChange={(e) => {
+                    setBackstory(e.target.value);
+                    setModuleData(prev => ({
+                      ...prev,
+                      wb_core_rpg: { ...prev.wb_core_rpg, backstory: e.target.value },
+                    }));
+                  }}
+                  minRows={3}
+                  placeholder="Character backstory — write manually or ask the Agent to draft one..."
+                />
+              </div>
             </div>
 
             <div className="bg-gray-800/60 border border-gray-700 rounded-xl p-4 sm:p-6 space-y-4">
@@ -507,6 +417,17 @@ export default function CharacterCreator({ onBack, onSaved, editCharacterId, ini
           </button>
         </div>
       </div>
+
+      <EditorAgentDrawer
+        isOpen={agentOpen}
+        onClose={() => setAgentOpen(false)}
+        surface="character"
+        title="Character Agent"
+        subtitle={name ? `Editing: ${name}` : (editCharacterId ? 'Edit Character' : 'New Character')}
+        storageKey={`wb_agent_chat:character:${editCharacterId || 'new'}`}
+        draft={characterAgentDraft}
+        onApplyDraft={applyCharacterAgentDraft}
+      />
     </div>
   );
 }

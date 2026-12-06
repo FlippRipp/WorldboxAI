@@ -7,15 +7,17 @@ async function request(path, options = {}) {
   });
   if (!res.ok) {
     const error = await res.json().catch(() => ({}));
-    throw new ApiError(res.status, error.detail || res.statusText);
+    throw new ApiError(res.status, error.detail || res.statusText, error);
   }
   return res.json();
 }
 
 export class ApiError extends Error {
-  constructor(status, detail) {
+  constructor(status, detail, payload = null) {
     super(detail);
     this.status = status;
+    this.payload = payload;
+    this.refusal = payload?.refusal || null;
   }
 }
 
@@ -60,12 +62,12 @@ export const api = {
   getInstructionSlots:        (modId) => request(`/api/modules/${modId}/instruction-slots`),
   getSaveModuleInstructions:  (saveId) => request(`/api/saves/${saveId}/module-instructions`),
   setSaveModuleInstructions:  (saveId, instructions) => request(`/api/saves/${saveId}/module-instructions`, { method: 'PUT', body: JSON.stringify({ module_instructions: instructions }) }),
-  rewriteModuleInstruction:   (modId, slotId, { request: req, currentText = null, scenarioContext = null }) =>
-    request(`/api/modules/${modId}/instructions/${slotId}/rewrite`, { method: 'POST', body: JSON.stringify({ request: req, current_text: currentText, scenario_context: scenarioContext }) }),
-  // One request, every slot of the module: a single LLM call rewrites each
-  // slot the request concerns and skips the rest ({instructions: {slotId: text}}).
-  rewriteAllModuleInstructions: (modId, { request: req, current = null, scenarioContext = null }) =>
-    request(`/api/modules/${modId}/instructions/rewrite-all`, { method: 'POST', body: JSON.stringify({ request: req, current, scenario_context: scenarioContext }) }),
+  // Unified conversational authoring agent (scenario, new_story, story_settings, character)
+  editorAgentChat: ({ surface, message, history = [], draft = {}, meta = {} }) =>
+    request('/api/editor-agent/chat', {
+      method: 'POST',
+      body: JSON.stringify({ surface, message, history, draft, meta }),
+    }),
   getModules:             () => request('/api/modules'),
   // App-wide module manager (enable/disable/install/remove; distinct from the
   // per-story module toggles above)
@@ -168,20 +170,6 @@ export const api = {
   loadScenario:           (scenarioId) => request(`/api/scenarios/${scenarioId}`),
   saveScenario:           (data) => request('/api/scenarios', { method: 'POST', body: JSON.stringify(data) }),
   deleteScenario:         (scenarioId) => request(`/api/scenarios/${scenarioId}`, { method: 'DELETE' }),
-  // LLM-as-editor: rewrite a scenario's starting_prompt/scenario_description to
-  // fit a natural-language request. `field` picks which prose field is edited.
-  rewriteScenarioPrompt:  ({ request: req, currentText = null, field = 'starting_prompt', context = {} }) =>
-                            request('/api/scenarios/rewrite-prompt', { method: 'POST', body: JSON.stringify({
-                              request: req, current_text: currentText, field,
-                              name: context.name ?? null,
-                              scenario_description: context.scenario_description ?? null,
-                              starting_prompt: context.starting_prompt ?? null,
-                              themes: context.themes ?? null,
-                              tags: context.tags ?? null,
-                              pacing: context.pacing ?? null,
-                              perspective: context.perspective ?? null,
-                              tense: context.tense ?? null,
-                            }) }),
 
   // Lorebooks (SillyTavern World Info imports, RAG-retrieved lore)
   importLorebook:          (data, name = null) => request('/api/lorebooks/import', { method: 'POST', body: JSON.stringify({ data, name }) }),
@@ -351,15 +339,11 @@ export const api = {
 
   // Character Builder
   listCharacters:           () => request('/api/character/list'),
-  generateCharacterName:    (params) => request('/api/character/generate-name', { method: 'POST', body: JSON.stringify(params) }),
-  generateCharacterAppearance: (params) => request('/api/character/generate-appearance', { method: 'POST', body: JSON.stringify(params) }),
   saveCharacter:            (data) => request('/api/character/save', { method: 'POST', body: JSON.stringify(data) }),
   loadCharacter:            (id) => request(`/api/character/load/${id}`),
   deleteCharacter:          (id) => request(`/api/character/${id}`, { method: 'DELETE' }),
   getCharacterModuleDefaults: (context = {}) =>
     request('/api/character/module-defaults', { method: 'POST', body: JSON.stringify({ context }) }),
-  generateCharacterRace: (params) => request('/api/character/generate-race', { method: 'POST', body: JSON.stringify(params) }),
-  generateCharacterStats: (params) => request('/api/character/generate-stats', { method: 'POST', body: JSON.stringify(params) }),
 
   // Experimental terrain visualization
   generateTerrain:          (params) => request('/api/terrain/generate', { method: 'POST', body: JSON.stringify(params) }),

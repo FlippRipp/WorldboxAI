@@ -199,19 +199,32 @@ def test_scenario_rewrite_and_create_save_api_voice_overrides(tmp_path, monkeypa
     seen = {}
 
     async def fake_completion(messages, **kwargs):
+        import json as _json
         seen["messages"] = messages
-        return '{"text": "I stepped out into the rain."}'
+        return _json.dumps({
+            "tool_calls": [
+                {
+                    "name": "update_scenario_fields",
+                    "args": {"fields": {"starting_prompt": "I stepped out into the rain."}},
+                }
+            ],
+            "reply": "Updated the starting prompt.",
+            "quick_replies": [],
+        })
 
     monkeypatch.setattr(server.engine.llm, "simple_completion", fake_completion)
 
-    res = client.post("/api/scenarios/rewrite-prompt", json={
-        "request": "you remember your memories",
-        "current_text": "You step out into the rain.",
-        "field": "starting_prompt",
-        "perspective": "first_person",
-        "tense": "past",
+    res = client.post("/api/editor-agent/chat", json={
+        "surface": "scenario",
+        "message": "you remember your memories",
+        "draft": {
+            "starting_prompt": "You step out into the rain.",
+            "perspective": "first_person",
+            "tense": "past",
+        },
     })
     assert res.status_code == 200
+    assert res.json()["draft"]["starting_prompt"] == "I stepped out into the rain."
     sys_content = seen["messages"][0]["content"]
     assert "first person, past tense" in sys_content
     assert "never to you, the AI" in sys_content

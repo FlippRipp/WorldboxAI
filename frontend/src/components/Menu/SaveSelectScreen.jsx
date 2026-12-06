@@ -6,6 +6,7 @@ import ModuleTogglePanel from '../shared/ModuleTogglePanel';
 import ModuleInline from '../shared/ModuleInline';
 import ModuleInstructionsEditor from '../shared/ModuleInstructionsEditor';
 import BranchNameDialog from '../shared/BranchNameDialog';
+import EditorAgentDrawer, { clearAgentChatStorage } from '../shared/EditorAgentDrawer';
 
 function formatLastPlayed(iso) {
   if (!iso) return null;
@@ -73,6 +74,8 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
   const [listError, setListError] = useState(null);
   const [createError, setCreateError] = useState(null);
   const [settingsError, setSettingsError] = useState(null);
+  const [newStoryAgentOpen, setNewStoryAgentOpen] = useState(false);
+  const [settingsAgentOpen, setSettingsAgentOpen] = useState(false);
 
   const loadData = () => {
     setLoading(true);
@@ -115,20 +118,30 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
   };
   useEffect(loadData, []);
 
+  const closeCreateView = () => {
+    setNewStoryAgentOpen(false);
+    setView('list');
+  };
+
+  const closeSettingsModal = () => {
+    setSettingsAgentOpen(false);
+    setEditingSave(null);
+  };
+
   // Android Back / browser Back: dismiss nested dialogs/views in LIFO order.
-  useBackTrap(view === 'create', () => { if (!creating) setView('list'); });
-  useBackTrap(editingSave != null, () => { if (!savingSettings && !branching) setEditingSave(null); });
+  useBackTrap(view === 'create', () => { if (!creating) closeCreateView(); });
+  useBackTrap(editingSave != null, () => { if (!savingSettings && !branching) closeSettingsModal(); });
   useBackTrap(branchPrompt != null, () => { if (!branching) setBranchPrompt(null); });
 
-  // Escape closes the settings modal (unless a save is in flight).
+  // Escape closes the settings modal (unless a save is in flight or the Agent drawer is open).
   useEffect(() => {
     if (!editingSave) return;
     const onKey = (e) => {
-      if (e.key === 'Escape' && !savingSettings) setEditingSave(null);
+      if (e.key === 'Escape' && !savingSettings && !settingsAgentOpen) closeSettingsModal();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editingSave, savingSettings]);
+  }, [editingSave, savingSettings, settingsAgentOpen]);
 
   const toggleModule = (modId, on) => {
     setEnabledModules((prev) => {
@@ -218,6 +231,7 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
   };
 
   const openSettings = async (saveId) => {
+    setSettingsAgentOpen(false);
     setEditingSave(saveId);
     setSavingSettings(false);
     setBranching(false);
@@ -271,7 +285,7 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
         await api.renameSave(editingSave, name);
         setSaves((prev) => prev.map((s) => (s.id === editingSave ? { ...s, display_name: name } : s)));
       }
-      setEditingSave(null);
+      closeSettingsModal();
     } catch (e) {
       setSettingsError(`Failed to save settings: ${e.message}`);
     }
@@ -294,7 +308,7 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
       const r = await api.branchSave(editingSave, { displayName: name });
       if (Array.isArray(r.saves)) setSaves(r.saves);
       setBranchPrompt(null);
-      setEditingSave(null);
+      closeSettingsModal();
     } catch (e) {
       // Keep the dialog open so the player can retry or cancel.
       setBranchError(`Failed to branch: ${e.message}`);
@@ -342,6 +356,8 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
       });
       // The backend turns spaces into underscores for the save id; mirror
       // that here so the id we hand over matches the created save.
+      clearAgentChatStorage('wb_agent_chat:new_story');
+      setNewStoryAgentOpen(false);
       onCreate(name.replace(/\s+/g, '_'), created?.state, created);
     } catch (e) {
       setCreateError(`Failed to create save: ${e.message}`);
@@ -350,11 +366,93 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
     }
   };
 
+  const newStoryAgentDraft = {
+    name: newName,
+    active_modules: modules.map((m) => m.id).filter((id) => enabledModules.has(id)),
+    story_source: storySource,
+    scenario_id: selectedScenario?.id || null,
+    scenario_revision_mode: selectedScenario?.revisionMode || 'strict',
+    scenario_modification_request: selectedScenario?.modificationRequest || '',
+    perspective: newPerspective || '',
+    tense: newTense || '',
+    module_instructions: moduleInstructions || {},
+    plot_likes: plotLikes,
+    plot_dislikes: plotDislikes,
+    character_id: selectedCharacter?.id || null,
+  };
+
+  const applyNewStoryAgentDraft = (nextDraft, nextMeta) => {
+    if (!nextDraft) return;
+    if (nextDraft.name !== undefined) setNewName(nextDraft.name);
+    if (Array.isArray(nextDraft.active_modules)) {
+      setEnabledModules(new Set(nextDraft.active_modules));
+    }
+    if ('scenario_id' in nextDraft) {
+      if (!nextDraft.scenario_id) {
+        setSelectedScenario(null);
+      } else {
+        setSelectedScenario({
+          id: nextDraft.scenario_id,
+          revisionMode: nextDraft.scenario_revision_mode || 'strict',
+          modificationRequest: nextDraft.scenario_modification_request || '',
+        });
+      }
+    }
+    if (nextDraft.perspective !== undefined) setNewPerspective(nextDraft.perspective || '');
+    if (nextDraft.tense !== undefined) setNewTense(nextDraft.tense || '');
+    if (nextDraft.module_instructions !== undefined) {
+      setModuleInstructions(nextDraft.module_instructions || {});
+    }
+    if (nextDraft.plot_likes !== undefined) setPlotLikes(nextDraft.plot_likes);
+    if (nextDraft.plot_dislikes !== undefined) setPlotDislikes(nextDraft.plot_dislikes);
+    if ('character_id' in nextDraft) {
+      if (!nextDraft.character_id) {
+        setSelectedCharacter(null);
+      } else {
+        const found = characters.find((c) => c.id === nextDraft.character_id);
+        setSelectedCharacter(found || { id: nextDraft.character_id, name: nextDraft.character_id });
+      }
+    }
+    if (nextMeta && 'scenario_instruction_defaults' in nextMeta) {
+      setScenarioInstructionDefaults(nextMeta.scenario_instruction_defaults || null);
+    }
+  };
+
+  const settingsAgentDraft = editingSave ? {
+    display_name: editName,
+    perspective: editStyle.perspective || '',
+    tense: editStyle.tense || '',
+    themes: editStyle.themes || '',
+    tags: editStyle.tags || '',
+    pacing: editStyle.pacing || '',
+    active_modules: modules.map((m) => m.id).filter((id) => editModules.has(id)),
+    module_instructions: editInstructions || {},
+  } : null;
+
+  const applySettingsAgentDraft = (nextDraft) => {
+    if (!nextDraft) return;
+    if (nextDraft.display_name !== undefined) setEditName(nextDraft.display_name);
+    setEditStyle((prev) => ({
+      ...prev,
+      perspective: nextDraft.perspective ?? prev.perspective,
+      tense: nextDraft.tense ?? prev.tense,
+      themes: nextDraft.themes ?? prev.themes,
+      tags: nextDraft.tags ?? prev.tags,
+      pacing: nextDraft.pacing ?? prev.pacing,
+    }));
+    if (Array.isArray(nextDraft.active_modules)) {
+      setEditModules(new Set(nextDraft.active_modules));
+    }
+    if (nextDraft.module_instructions !== undefined) {
+      setEditInstructions(nextDraft.module_instructions || {});
+    }
+  };
+
   return (
-    <div className="min-h-dvh bg-gradient-to-br from-gray-950 via-gray-900 to-gray-950 flex flex-col items-center p-4 sm:p-6">
+    <div className={`min-h-dvh bg-gradient-to-br from-gray-950 via-gray-900 to-gray-950 flex flex-col items-center p-4 sm:p-6 transition-all ${view === 'create' && newStoryAgentOpen ? 'lg:pr-[460px] xl:pr-[500px]' : ''}`}>
       <div className="w-full max-w-2xl">
         <button
-          onClick={view === 'create' ? () => setView('list') : onBack}
+          onClick={view === 'create' ? closeCreateView : onBack}
           className="min-h-11 inline-flex items-center gap-2 text-gray-400 hover:text-gray-200 transition-colors mb-4 sm:mb-8 pr-3 -ml-1 px-1 rounded-lg"
         >
           <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -464,9 +562,24 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
             <h2 className="text-3xl font-bold text-gray-100 mb-2">Create New Story</h2>
             <p className="text-gray-500 text-sm mb-8">Name your story and choose how it begins.</p>
 
-            <div className="flex items-center justify-between mb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <h3 className="text-lg font-semibold text-gray-200">Story Setup</h3>
-              <ModuleTogglePanel modules={modules} enabled={enabledModules} onToggle={toggleModule} label="Active Modules" />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setNewStoryAgentOpen((v) => !v)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-sm transition-colors ${
+                    newStoryAgentOpen
+                      ? 'border-purple-500 bg-purple-900/40 text-purple-200'
+                      : 'border-gray-700 bg-gray-800 hover:bg-gray-700 text-gray-300'
+                  }`}
+                  title="Open conversational Agent to discuss and configure your new story"
+                >
+                  <span>💬</span>
+                  <span>Agent</span>
+                </button>
+                <ModuleTogglePanel modules={modules} enabled={enabledModules} onToggle={toggleModule} label="Active Modules" />
+              </div>
             </div>
             <div className="space-y-4">
               <div className="flex gap-2">
@@ -731,29 +844,44 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
       {editingSave && (
         <div
           className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4"
-          onClick={() => !savingSettings && setEditingSave(null)}
+          onClick={() => !savingSettings && closeSettingsModal()}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-label="Story settings"
-            className="w-full max-w-md rounded-xl border border-gray-700 bg-gray-900 shadow-2xl max-h-[85vh] overflow-y-auto book-scroll"
+            className={`w-full max-w-md rounded-xl border border-gray-700 bg-gray-900 shadow-2xl max-h-[85vh] overflow-y-auto book-scroll transition-all ${settingsAgentOpen ? 'lg:mr-[460px] xl:mr-[500px]' : ''}`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between p-4 border-b border-gray-700">
-              <div>
+            <div className="flex items-center justify-between p-4 border-b border-gray-700 gap-2">
+              <div className="min-w-0">
                 <h3 className="text-lg font-semibold text-gray-100">Story Settings</h3>
                 <p className="text-xs text-gray-500 mt-0.5 truncate">{editingSave}</p>
               </div>
-              <button
-                onClick={() => !savingSettings && setEditingSave(null)}
-                className="text-gray-500 hover:text-gray-300 transition-colors"
-                aria-label="Close"
-              >
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSettingsAgentOpen((v) => !v)}
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-colors ${
+                    settingsAgentOpen
+                      ? 'border-purple-500 bg-purple-900/40 text-purple-200'
+                      : 'border-gray-700 bg-gray-800 hover:bg-gray-700 text-gray-300'
+                  }`}
+                  title="Open conversational Agent to discuss and edit this story's settings"
+                >
+                  <span>💬</span>
+                  <span>Agent</span>
+                </button>
+                <button
+                  onClick={() => !savingSettings && closeSettingsModal()}
+                  className="text-gray-500 hover:text-gray-300 transition-colors"
+                  aria-label="Close"
+                >
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                  </svg>
+                </button>
+              </div>
             </div>
 
             <div className="p-4 border-b border-gray-700">
@@ -906,7 +1034,7 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
             )}
             <div className="flex items-center justify-end gap-2 p-4 border-t border-gray-700">
               <button
-                onClick={() => setEditingSave(null)}
+                onClick={closeSettingsModal}
                 disabled={savingSettings}
                 className="px-4 py-2 rounded-lg border border-gray-700 hover:bg-gray-800 disabled:opacity-50 text-sm text-gray-300 transition-colors"
               >
@@ -922,6 +1050,35 @@ export default function SaveSelectScreen({ onLoad, onCreate, onBack, initialModu
             </div>
           </div>
         </div>
+      )}
+
+      {view === 'create' && (
+        <EditorAgentDrawer
+          isOpen={newStoryAgentOpen}
+          onClose={() => setNewStoryAgentOpen(false)}
+          surface="new_story"
+          title="New Story Agent"
+          subtitle={newName ? `Draft: ${newName}` : 'Configure your new story'}
+          storageKey="wb_agent_chat:new_story"
+          draft={newStoryAgentDraft}
+          meta={{ scenario_instruction_defaults: scenarioInstructionDefaults }}
+          onApplyDraft={applyNewStoryAgentDraft}
+        />
+      )}
+
+      {editingSave && (
+        <EditorAgentDrawer
+          isOpen={settingsAgentOpen}
+          onClose={() => setSettingsAgentOpen(false)}
+          surface="story_settings"
+          title="Story Settings Agent"
+          subtitle={editName || editingSave}
+          storageKey={`wb_agent_chat:story_settings:${editingSave}`}
+          draft={settingsAgentDraft}
+          meta={{ save_id: editingSave, scenario_defaults: editScenarioDefaults }}
+          onApplyDraft={applySettingsAgentDraft}
+          zIndexClass="z-[60]"
+        />
       )}
 
       {branchPrompt && (

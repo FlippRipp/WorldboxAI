@@ -1,9 +1,11 @@
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from backend.engine.registry import ModuleRegistry, ModuleManagerError, parse_github_url, github_archive_url
 from backend.engine.graph import EngineGraph, CHARACTER_UPDATE_FIELDS
-from backend.engine.llm import LLMProviderError
+from backend.engine.llm import LLMProviderError, LLMRefusalError
+from backend.engine.editor_agent import run_editor_agent_turn
 from backend.engine.llm_inspector import LLMInspector
 from backend.engine.llm_call_log import LLMCallLog
 from backend.engine.usage_tracker import UsageLedger
@@ -14,13 +16,8 @@ from backend.engine.character_builder import CharacterBuilder
 from backend.engine.scenario import ScenarioStore
 from backend.engine.prompt_pipeline import STORY_STYLE_FIELDS
 from backend.engine.narrative_voice import (
-    input_pronoun_grounding,
-    narration_voice_directive,
     normalize_perspective,
     normalize_tense,
-    perspective_short_label,
-    resolve_narrative_voice,
-    tense_short_label,
 )
 from backend.engine.lorebook import LorebookStore, make_story_entry, patch_story_entry, story_entries_book
 from backend.engine.memory import embed_texts_batch
@@ -739,208 +736,55 @@ async def get_module_instruction_slots(mod_id: str):
     return {"slots": _module_instruction_slots(mod_id)}
 
 
-def _scenario_context_parts(ctx: Optional[dict], exclude: tuple = ()) -> list[str]:
-    """Render a scenario's fields as tagged context blocks for the LLM editors.
-    ``exclude`` names fields to skip (e.g. the one currently being edited, which
-    the caller already supplies as the working text). Empty fields are omitted."""
-    if not isinstance(ctx, dict):
-        return []
-    labels = [
-        ("name", "scenario_name"),
-        ("scenario_description", "scenario_description"),
-        ("starting_prompt", "starting_prompt"),
-        ("themes", "themes"),
-        ("tags", "tags"),
-        ("pacing", "pacing"),
-        ("perspective", "perspective"),
-        ("tense", "tense"),
-    ]
-    parts = []
-    for key, tag in labels:
-        if key in exclude:
-            continue
-        val = str(ctx.get(key) or "").strip()
-        if val:
-            parts.append(f"<{tag}>\n{val}\n</{tag}>")
-    return parts
+class EditorAgentChatRequest(BaseModel):
+    surface: Literal["scenario", "new_story", "story_settings", "character"]
+    message: str
+    history: list[dict] = []
+    draft: dict = {}
+    meta: dict = {}
 
 
-class RewriteInstructionRequest(BaseModel):
-    request: str
-    current_text: Optional[str] = None
-    # Optional scenario the instruction is being authored for, so the rewrite
-    # can fit the story: {name, scenario_description, starting_prompt, themes,
-    # tags, pacing}. Any subset; empty fields are ignored.
-    scenario_context: Optional[dict] = None
-
-
-@app.post("/api/modules/{mod_id}/instructions/{slot_id}/rewrite")
-async def rewrite_module_instruction(mod_id: str, slot_id: str, payload: RewriteInstructionRequest):
-    """Rewrite an instruction slot's directive to fit a natural-language
-    request. The default directive is always the base; the current (edited)
-    text is offered as extra context so the player can iterate. When a scenario
-    context is supplied, the rewrite is made aware of the story it belongs to."""
-    import json as _json
-    slots = {s.get("id"): s for s in _module_instruction_slots(mod_id)}
-    slot = slots.get(slot_id)
-    if slot is None:
-        raise HTTPException(status_code=404, detail=f"Module '{mod_id}' has no instruction slot '{slot_id}'.")
-    request_text = (payload.request or "").strip()
-    if not request_text:
-        raise HTTPException(status_code=400, detail="A rewrite request is required.")
-    default_text = str(slot.get("default") or "").strip()
-    current_text = (payload.current_text or "").strip()
-    user_parts = [f"<default_instruction>\n{default_text}\n</default_instruction>"]
-    if current_text and current_text != default_text:
-        user_parts.append(f"<current_instruction>\n{current_text}\n</current_instruction>")
-    scenario_parts = _scenario_context_parts(payload.scenario_context)
-    if scenario_parts:
-        user_parts.append("<scenario_context>\n" + "\n".join(scenario_parts) + "\n</scenario_context>")
-    user_parts.append(f"<user_request>\n{request_text}\n</user_request>")
-    voice = resolve_narrative_voice(
-        session_manager.state,
-        settings=backend_settings,
-        style_override=payload.scenario_context if isinstance(payload.scenario_context, dict) else None,
-    )
-    pronoun_rule = input_pronoun_grounding(
-        voice["perspective"], voice["tense"], voice["player_name"]
-    )
-    messages = [
-        {"role": "system", "content": (
-            "You customize the generation instructions of a text-RPG game system. The player "
-            "describes how they want this piece of the game's behavior to change; rewrite the "
-            "instruction text to fit their request. Base the rewrite on the default instruction; "
-            "when a current instruction is also given, the player is iterating on it, so treat it "
-            "as the starting point and the default as reference. When a scenario context is given, "
-            "it describes the story these instructions are for — use it to make the instruction fit "
-            "that setting and tone, but keep the instruction general module guidance rather than "
-            "narrating the scenario. "
-            f"{pronoun_rule} "
-            "Keep everything the request does "
-            "not ask to change, keep roughly the same length and the same imperative style, and "
-            "write the instruction as plain prose or dash bullets. The instruction text itself "
-            "must never mention JSON, output formats, field names, or how many items to produce - "
-            "the game system handles those separately. "
-            "Output only valid JSON: {\"instruction\": \"...\"}"
-        )},
-        {"role": "user", "content": "\n\n".join(user_parts)},
-    ]
+@app.post("/api/editor-agent/chat")
+async def editor_agent_chat(payload: EditorAgentChatRequest):
+    if not (payload.message or "").strip():
+        raise HTTPException(status_code=400, detail="A message is required.")
     try:
-        content = await engine.llm.simple_completion(
-            messages,
-            model=engine.llm.storyteller_model,
-            response_format={"type": "json_object"},
-            inspector_ctx={"call_type": "instruction_rewrite", "step": f"instructions:{mod_id}:{slot_id}"},
+        return await run_editor_agent_turn(
+            surface=payload.surface,
+            message=payload.message,
+            history=payload.history,
+            draft=payload.draft,
+            meta=payload.meta,
+            registry=registry,
+            scenario_store=scenario_store,
+            lorebook_store=lorebook_store,
+            character_builder=character_builder,
+            session_manager=session_manager,
+            backend_settings=backend_settings,
+            llm=engine.llm,
+            get_locked_modules=_get_locked_instruction_modules,
         )
-        rewritten = str(_json.loads(content).get("instruction") or "").strip()
-    except LLMProviderError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
-    except (ValueError, TypeError, AttributeError) as exc:
-        raise HTTPException(status_code=502, detail=f"Instruction rewrite returned unusable output: {exc}")
-    if not rewritten:
-        raise HTTPException(status_code=502, detail="Instruction rewrite returned no instruction text.")
-    return {"instruction": rewritten}
-
-
-class RewriteAllInstructionsRequest(BaseModel):
-    request: str
-    # Current per-slot overrides ({slot_id: text}); slots being iterated on.
-    current: Optional[dict] = None
-    # Optional scenario the instructions are authored for (same shape as the
-    # single-slot endpoint's scenario_context).
-    scenario_context: Optional[dict] = None
-
-
-@app.post("/api/modules/{mod_id}/instructions/rewrite-all")
-async def rewrite_all_module_instructions(mod_id: str, payload: RewriteAllInstructionsRequest):
-    """One request, every instruction slot of a module: a single LLM call
-    reads all of the module's slots (defaults plus any current overrides) and
-    the player's request, and rewrites each slot the request concerns. Slots
-    the request does not touch come back empty and are omitted from the
-    response, so the UI leaves them as they are."""
-    import json as _json
-    slots = _module_instruction_slots(mod_id)
-    request_text = (payload.request or "").strip()
-    if not request_text:
-        raise HTTPException(status_code=400, detail="A rewrite request is required.")
-    current = payload.current if isinstance(payload.current, dict) else {}
-
-    slot_parts = []
-    for slot in slots:
-        sid = slot.get("id")
-        part = [
-            f'<slot id="{sid}">',
-            f"<label>{slot.get('label') or sid}</label>",
-            f"<purpose>{slot.get('description') or ''}</purpose>",
-            f"<default_instruction>\n{str(slot.get('default') or '').strip()}\n</default_instruction>",
-        ]
-        current_text = str(current.get(sid) or "").strip()
-        if current_text and current_text != str(slot.get("default") or "").strip():
-            part.append(f"<current_instruction>\n{current_text}\n</current_instruction>")
-        part.append("</slot>")
-        slot_parts.append("\n".join(part))
-
-    user_parts = ["<slots>\n" + "\n\n".join(slot_parts) + "\n</slots>"]
-    scenario_parts = _scenario_context_parts(payload.scenario_context)
-    if scenario_parts:
-        user_parts.append("<scenario_context>\n" + "\n".join(scenario_parts) + "\n</scenario_context>")
-    user_parts.append(f"<user_request>\n{request_text}\n</user_request>")
-
-    voice = resolve_narrative_voice(
-        session_manager.state,
-        settings=backend_settings,
-        style_override=payload.scenario_context if isinstance(payload.scenario_context, dict) else None,
-    )
-    pronoun_rule = input_pronoun_grounding(
-        voice["perspective"], voice["tense"], voice["player_name"]
-    )
-
-    slot_ids = [s.get("id") for s in slots]
-    messages = [
-        {"role": "system", "content": (
-            "You customize the generation instructions of a text-RPG game system. The module has "
-            "several instruction slots, each steering one of its AI prompts; the player gives ONE "
-            "request that may concern some or all of them. For each slot, decide whether the request "
-            "applies to it. If it does, rewrite that slot's instruction to fit the request - base the "
-            "rewrite on the default instruction, or on the current instruction when one is given "
-            "(the player is iterating on it). "
-            f"{pronoun_rule} "
-            "Keep everything the request does not ask to change, "
-            "keep roughly the same length and the same imperative style, and write instructions as "
-            "plain prose or dash bullets. If the request does NOT apply to a slot, return an empty "
-            "string for it - never rewrite a slot just to rephrase it. The instruction text itself "
-            "must never mention JSON, output formats, field names, or how many items to produce - "
-            "the game system handles those separately. "
-            "Output only valid JSON with exactly these keys: "
-            + _json.dumps({sid: "rewritten instruction or \"\"" for sid in slot_ids})
-        )},
-        {"role": "user", "content": "\n\n".join(user_parts)},
-    ]
-    try:
-        content = await engine.llm.simple_completion(
-            messages,
-            model=engine.llm.storyteller_model,
-            response_format={"type": "json_object"},
-            inspector_ctx={"call_type": "instruction_rewrite", "step": f"instructions:{mod_id}:all"},
+    except LLMRefusalError as exc:
+        logger.warning(
+            "Editor agent refusal (surface=%s provider=%s model=%s finish_reason=%s retried=%s attempts=%s): %s",
+            payload.surface,
+            exc.provider,
+            exc.model,
+            exc.finish_reason,
+            exc.retried,
+            exc.attempts,
+            exc,
         )
-        parsed = _json.loads(content)
-    except LLMProviderError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=502, detail=f"Instruction rewrite returned unusable output: {exc}")
-    if not isinstance(parsed, dict):
-        raise HTTPException(status_code=502, detail="Instruction rewrite returned unusable output.")
-    instructions = {
-        sid: str(parsed.get(sid) or "").strip()
-        for sid in slot_ids
-        if str(parsed.get(sid) or "").strip()
-    }
-    if not instructions:
-        raise HTTPException(
+        return JSONResponse(
             status_code=502,
-            detail="The AI found no instruction this request applies to. Try wording it toward what the module should do.",
+            content={"detail": str(exc), "refusal": exc.to_dict()},
         )
-    return {"instructions": instructions}
+    except LLMProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 @app.get("/api/session")
 async def get_session():
@@ -1762,17 +1606,16 @@ class ModuleInstructionsRequest(BaseModel):
     module_instructions: dict
 
 
-def _enforce_instruction_locks(save_id: str, incoming: dict):
-    """A module whose ``locks_module_settings`` setting is on (Hardcore Mode)
-    also freezes its instruction overrides — the action-judging directive is
-    exactly what Hardcore is meant to lock. Cheats bypass, like settings."""
+def _get_locked_instruction_modules(save_id: str) -> dict[str, str]:
+    """Return {mod_id: mod_name} for modules whose instructions are frozen by
+    Hardcore Mode (bypassed when global cheats are enabled)."""
     if backend_settings.get("cheats.enabled"):
-        return
+        return {}
     if save_id == session_manager.active_save_id:
         stored_configs = session_manager.state.get("module_configs", {})
     else:
         stored_configs = session_manager.save_manager.read_module_configs(save_id)
-    stored_instructions = stored_configs.get("__module_instructions__") or {}
+    locked = {}
     for mod_id, mod_data in registry.get_modules().items():
         schema = mod_data.get("manifest", {}).get("settings_schema") or {}
         lock_key = next(
@@ -1782,10 +1625,25 @@ def _enforce_instruction_locks(save_id: str, incoming: dict):
         if lock_key is None:
             continue
         stored = stored_configs.get(mod_id) or {}
-        if not stored.get(lock_key, schema[lock_key].get("default", False)):
-            continue
+        if stored.get(lock_key, schema[lock_key].get("default", False)):
+            locked[mod_id] = mod_data.get("manifest", {}).get("name", mod_id)
+    return locked
+
+
+def _enforce_instruction_locks(save_id: str, incoming: dict):
+    """A module whose ``locks_module_settings`` setting is on (Hardcore Mode)
+    also freezes its instruction overrides — the action-judging directive is
+    exactly what Hardcore is meant to lock. Cheats bypass, like settings."""
+    locked = _get_locked_instruction_modules(save_id)
+    if not locked:
+        return
+    if save_id == session_manager.active_save_id:
+        stored_configs = session_manager.state.get("module_configs", {})
+    else:
+        stored_configs = session_manager.save_manager.read_module_configs(save_id)
+    stored_instructions = stored_configs.get("__module_instructions__") or {}
+    for mod_id, mod_name in locked.items():
         if (incoming.get(mod_id) or {}) != (stored_instructions.get(mod_id) or {}):
-            mod_name = mod_data.get("manifest", {}).get("name", mod_id)
             raise HTTPException(
                 status_code=403,
                 detail=f"{mod_name} instructions are locked by Hardcore Mode.",
@@ -2087,116 +1945,6 @@ async def save_scenario(request: ScenarioRequest):
         return {"scenario": scenario_store.save_scenario(data)}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
-
-class RewriteScenarioPromptRequest(BaseModel):
-    request: str
-    current_text: Optional[str] = None
-    # Which field is being edited — "starting_prompt" (the literal first AI
-    # message) or "scenario_description" (the system prompt framing the story).
-    # Governs how the rewrite is framed.
-    field: Optional[str] = "starting_prompt"
-    # The rest of the scenario, so the rewrite is aware of everything else the
-    # player has entered. The field being edited is excluded automatically
-    # (it arrives as ``current_text``). Any subset; empty fields are ignored.
-    name: Optional[str] = None
-    scenario_description: Optional[str] = None
-    starting_prompt: Optional[str] = None
-    themes: Optional[str] = None
-    tags: Optional[str] = None
-    pacing: Optional[str] = None
-    perspective: Optional[str] = None
-    tense: Optional[str] = None
-
-
-@app.post("/api/scenarios/rewrite-prompt")
-async def rewrite_scenario_prompt(payload: RewriteScenarioPromptRequest):
-    """Use the LLM as an editor for a scenario's prose fields. The player
-    supplies a free-text request ("make it darker", "tighten the writing") and
-    the current text; the model returns a rewritten version. Handles both the
-    starting prompt (the opening message) and the scenario description (the
-    system prompt), differing only in how the task is framed."""
-    import json as _json
-    request_text = (payload.request or "").strip()
-    if not request_text:
-        raise HTTPException(status_code=400, detail="An edit request is required.")
-    current_text = (payload.current_text or "").strip()
-    field = payload.field if payload.field in ("starting_prompt", "scenario_description") else "starting_prompt"
-    voice = resolve_narrative_voice(
-        settings=backend_settings,
-        style_override={"perspective": payload.perspective, "tense": payload.tense},
-    )
-
-    if field == "starting_prompt":
-        pov_label = perspective_short_label(voice["perspective"])
-        tense_label = tense_short_label(voice["tense"])
-        voice_block = narration_voice_directive(voice["perspective"], voice["tense"])
-        role = (
-            "You are an expert interactive-fiction editor. The text is the opening message of a "
-            f"text-RPG story — the literal first thing the player reads, written in {pov_label}, "
-            f"{tense_label} and in-fiction (no meta commentary, no headings, no quotation marks "
-            "around the whole thing). Revise it to fit the player's request while keeping it a "
-            f"self-contained opening scene that hands the story to the player. {voice_block}"
-        )
-    else:
-        pronoun_rule = input_pronoun_grounding(voice["perspective"], voice["tense"])
-        role = (
-            "You are an expert interactive-fiction editor. The text is a scenario description — a "
-            "system prompt that frames the setting, situation, and tone for the AI game master. "
-            "It is written as instructional/descriptive prose about the world, not as in-story "
-            "narration. Revise it to fit the player's request while keeping it usable as a "
-            f"framing prompt for the AI. {pronoun_rule}"
-        )
-
-    # Everything else in the scenario is context; the field being edited is
-    # excluded (it is the working text) so it is not duplicated back.
-    context_parts = _scenario_context_parts(
-        {
-            "name": payload.name,
-            "scenario_description": payload.scenario_description,
-            "starting_prompt": payload.starting_prompt,
-            "themes": payload.themes,
-            "tags": payload.tags,
-            "pacing": payload.pacing,
-            "perspective": payload.perspective,
-            "tense": payload.tense,
-        },
-        exclude=(field,),
-    )
-
-    user_parts = list(context_parts)
-    if current_text:
-        user_parts.append(f"<current_text>\n{current_text}\n</current_text>")
-    else:
-        user_parts.append("<current_text>\n(empty — draft the text from scratch)\n</current_text>")
-    user_parts.append(f"<edit_request>\n{request_text}\n</edit_request>")
-
-    messages = [
-        {"role": "system", "content": (
-            f"{role} Apply only what the request asks for and preserve everything it does not "
-            "mention. When the request is about writing quality (clarity, flow, vividness), improve "
-            "the prose without changing the meaning or events. Keep roughly the same length unless "
-            "the request implies otherwise. Return only the rewritten text with no preamble, "
-            "explanation, or surrounding quotes. "
-            "Output only valid JSON: {\"text\": \"...\"}"
-        )},
-        {"role": "user", "content": "\n\n".join(user_parts)},
-    ]
-    try:
-        content = await engine.llm.simple_completion(
-            messages,
-            model=engine.llm.storyteller_model,
-            response_format={"type": "json_object"},
-            inspector_ctx={"call_type": "scenario_prompt_rewrite", "step": f"scenario:{field}"},
-        )
-        rewritten = str(_json.loads(content).get("text") or "").strip()
-    except LLMProviderError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
-    except (ValueError, TypeError, AttributeError) as exc:
-        raise HTTPException(status_code=502, detail=f"Scenario prompt rewrite returned unusable output: {exc}")
-    if not rewritten:
-        raise HTTPException(status_code=502, detail="Scenario prompt rewrite returned no text.")
-    return {"text": rewritten}
 
 
 @app.delete("/api/scenarios/{scenario_id}")
@@ -2512,37 +2260,6 @@ async def session_reveal_node(request: RevealNodeRequest):
 
 # === Character Builder Routes ===
 
-class GenerateNameRequest(BaseModel):
-    context: dict = {}
-    gender: str = ""
-    race: str = ""
-    seed: str = ""
-
-
-class GenerateAppearanceRequest(BaseModel):
-    short_description: str = ""
-    context: dict = {}
-    gender: str = ""
-    race: str = ""
-    name: str = ""
-
-
-class GenerateRaceRequest(BaseModel):
-    context: dict = {}
-    gender: str = ""
-    seed: str = ""
-
-
-class GenerateStatsRequest(BaseModel):
-    concept: str = ""
-    context: dict = {}
-    gender: str = ""
-    race: str = ""
-    name: str = ""
-    short_appearance: str = ""
-    full_appearance: str = ""
-
-
 class SaveCharacterRequest(BaseModel):
     id: str
     name: str = ""
@@ -2561,53 +2278,6 @@ class WorldContextRequest(BaseModel):
 @app.get("/api/character/list")
 async def list_characters():
     return {"characters": character_builder.list_characters()}
-
-
-@app.post("/api/character/generate-name")
-async def generate_character_name(request: GenerateNameRequest):
-    result = await character_builder.generate_name(
-        context=request.context,
-        gender=request.gender,
-        race=request.race,
-        seed=request.seed,
-    )
-    return result
-
-
-@app.post("/api/character/generate-appearance")
-async def generate_character_appearance(request: GenerateAppearanceRequest):
-    result = await character_builder.generate_full_appearance(
-        short_desc=request.short_description,
-        context=request.context,
-        gender=request.gender,
-        race=request.race,
-        name=request.name,
-    )
-    return result
-
-
-@app.post("/api/character/generate-race")
-async def generate_character_race(request: GenerateRaceRequest):
-    result = await character_builder.generate_race(
-        context=request.context,
-        gender=request.gender,
-        seed=request.seed,
-    )
-    return result
-
-
-@app.post("/api/character/generate-stats")
-async def generate_character_stats(request: GenerateStatsRequest):
-    result = await character_builder.generate_stats(
-        concept=request.concept,
-        context=request.context,
-        gender=request.gender,
-        race=request.race,
-        name=request.name,
-        short_appearance=request.short_appearance,
-        full_appearance=request.full_appearance,
-    )
-    return result
 
 
 @app.post("/api/character/save")

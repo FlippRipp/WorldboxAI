@@ -6,12 +6,9 @@ import { api } from '../../lib/api';
 // settings modal. The host owns the value; this component only edits it.
 // An empty field means "use the built-in default". `scenarioDefaults`, when
 // given, is the linked scenario's override map: reset restores that value
-// instead of clearing. `scenarioContext`, when given, is the surrounding
-// scenario ({name, scenario_description, starting_prompt, themes, tags,
-// pacing}); it rides along with the AI rewrite so the instruction can be made
-// aware of the story it belongs to. Modules without instruction slots are
-// skipped; modules toggled off are hidden but their entered data stays in the
-// host's state (same convention as ModuleTogglePanel).
+// instead of clearing. Modules without instruction slots are skipped; modules
+// toggled off are hidden but their entered data stays in the host's state
+// (same convention as ModuleTogglePanel).
 
 // Slot lists are static per server run: fetch each module's once and share.
 const slotsCache = {};
@@ -23,36 +20,10 @@ async function fetchSlots(modId) {
   return slotsCache[modId];
 }
 
-function SlotEditor({ modId, slot, text, scenarioDefault, scenarioContext, onText }) {
-  const [rewriteReq, setRewriteReq] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
+function SlotEditor({ slot, text, scenarioDefault, onText }) {
   const hasScenarioDefault = Boolean((scenarioDefault || '').trim());
-  const isCustom = Boolean((text || '').trim());
-
-  const rewrite = async () => {
-    const req = rewriteReq.trim();
-    if (!req || busy) return;
-    setBusy(true);
-    setError('');
-    try {
-      const res = await api.rewriteModuleInstruction(modId, slot.id, {
-        request: req,
-        currentText: (text || '').trim() || null,
-        scenarioContext: scenarioContext || null,
-      });
-      onText(res.instruction);
-      setRewriteReq('');
-    } catch (e) {
-      setError(e.message || 'Rewrite failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const reset = () => {
-    setError('');
     onText(hasScenarioDefault ? scenarioDefault : '');
   };
 
@@ -76,9 +47,9 @@ function SlotEditor({ modId, slot, text, scenarioDefault, scenarioContext, onTex
 
       <textarea
         value={text || ''}
-        onChange={(e) => { onText(e.target.value); setError(''); }}
+        onChange={(e) => onText(e.target.value)}
         rows={3}
-        placeholder="Using the default instruction — type here or describe a change below to customize."
+        placeholder="Using the default instruction — type here or use the Agent to customize."
         className="w-full px-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-gray-200 placeholder-gray-600 focus:outline-none focus:border-purple-500 resize-y"
       />
 
@@ -90,101 +61,11 @@ function SlotEditor({ modId, slot, text, scenarioDefault, scenarioContext, onTex
           {slot.default}
         </pre>
       </details>
-
-      <div className="flex items-center gap-2">
-        <input
-          value={rewriteReq}
-          onChange={(e) => setRewriteReq(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); rewrite(); } }}
-          placeholder='Describe what you want, e.g. "skills should lean on forbidden pacts"'
-          className="flex-1 px-3 py-1.5 rounded-lg bg-gray-900 border border-gray-700 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-purple-500"
-        />
-        <button
-          onClick={rewrite}
-          disabled={busy || !rewriteReq.trim()}
-          className="shrink-0 px-3 py-1.5 rounded-lg text-xs bg-purple-700 hover:bg-purple-600 disabled:opacity-50 disabled:cursor-not-allowed text-white transition-colors"
-          title={`AI rewrites the ${isCustom ? 'current' : 'default'} instruction to fit your request`}
-        >
-          {busy ? 'Rewriting…' : '✨ Rewrite'}
-        </button>
-      </div>
-      {error && <p className="text-xs text-red-400">{error}</p>}
     </div>
   );
 }
 
-// One AI box for the whole module: a single request is applied across every
-// instruction slot in one LLM call. Slots the request doesn't concern are
-// left untouched; the per-slot ✨ Rewrite boxes remain for targeted edits.
-function ModuleRewriteAll({ modId, slots, modValue, scenarioContext, onMerge }) {
-  const [req, setReq] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [applied, setApplied] = useState(null); // slot ids last rewritten
-
-  const rewriteAll = async () => {
-    const request = req.trim();
-    if (!request || busy) return;
-    setBusy(true);
-    setError('');
-    setApplied(null);
-    try {
-      const current = {};
-      for (const slot of slots) {
-        const text = (modValue[slot.id] || '').trim();
-        if (text) current[slot.id] = text;
-      }
-      const res = await api.rewriteAllModuleInstructions(modId, {
-        request,
-        current: Object.keys(current).length ? current : null,
-        scenarioContext: scenarioContext || null,
-      });
-      onMerge(res.instructions || {});
-      setApplied(Object.keys(res.instructions || {}));
-      setReq('');
-    } catch (e) {
-      setError(e.message || 'Rewrite failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const labelFor = (id) => slots.find((s) => s.id === id)?.label || id;
-
-  return (
-    <div className="rounded-lg border border-purple-800/50 bg-purple-950/20 p-3 space-y-2">
-      <div className="text-xs text-gray-400">
-        Describe a change once and the AI applies it across all of this module's instructions,
-        touching only the ones it concerns.
-      </div>
-      <div className="flex items-center gap-2">
-        <input
-          value={req}
-          onChange={(e) => { setReq(e.target.value); setError(''); }}
-          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); rewriteAll(); } }}
-          placeholder='e.g. "everything should revolve around naval life and the sea"'
-          className="flex-1 px-3 py-1.5 rounded-lg bg-gray-900 border border-gray-700 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-purple-500"
-        />
-        <button
-          onClick={rewriteAll}
-          disabled={busy || !req.trim()}
-          className="shrink-0 px-3 py-1.5 rounded-lg text-xs bg-purple-700 hover:bg-purple-600 disabled:opacity-50 disabled:cursor-not-allowed text-white transition-colors"
-          title="One AI call rewrites every instruction this request concerns"
-        >
-          {busy ? 'Rewriting…' : '✨ Rewrite all'}
-        </button>
-      </div>
-      {error && <p className="text-xs text-red-400">{error}</p>}
-      {applied && (
-        <p className="text-xs text-emerald-400/90">
-          Updated: {applied.map(labelFor).join(', ')}. Review below and adjust freely.
-        </p>
-      )}
-    </div>
-  );
-}
-
-function ModuleSection({ mod, value, scenarioDefaults, scenarioContext, onChange }) {
+function ModuleSection({ mod, value, scenarioDefaults, onChange }) {
   const [slots, setSlots] = useState(null);
   const [loadError, setLoadError] = useState('');
 
@@ -202,36 +83,18 @@ function ModuleSection({ mod, value, scenarioDefaults, scenarioContext, onChange
     if (!text) delete nextMod[slotId];
     onChange({ ...(value || {}), [mod.id]: nextMod });
   };
-  const mergeSlotTexts = (instructions) => {
-    const nextMod = { ...modValue };
-    for (const [slotId, text] of Object.entries(instructions)) {
-      if (text) nextMod[slotId] = text;
-    }
-    onChange({ ...(value || {}), [mod.id]: nextMod });
-  };
 
   if (loadError) return <p className="text-xs text-red-400">{mod.name || mod.id}: {loadError}</p>;
   if (!slots) return <p className="text-xs text-gray-500">Loading {mod.name || mod.id} instructions…</p>;
 
   return (
     <div className="space-y-2">
-      {slots.length > 1 && (
-        <ModuleRewriteAll
-          modId={mod.id}
-          slots={slots}
-          modValue={modValue}
-          scenarioContext={scenarioContext}
-          onMerge={mergeSlotTexts}
-        />
-      )}
       {slots.map((slot) => (
         <SlotEditor
           key={slot.id}
-          modId={mod.id}
           slot={slot}
           text={modValue[slot.id] || ''}
           scenarioDefault={scenarioDefaults?.[mod.id]?.[slot.id] || ''}
-          scenarioContext={scenarioContext}
           onText={(text) => setSlotText(slot.id, text)}
         />
       ))}
@@ -239,7 +102,7 @@ function ModuleSection({ mod, value, scenarioDefaults, scenarioContext, onChange
   );
 }
 
-export default function ModuleInstructionsEditor({ modules = [], enabledModules, value, onChange, scenarioDefaults = null, scenarioContext = null }) {
+export default function ModuleInstructionsEditor({ modules = [], enabledModules, value, onChange, scenarioDefaults = null }) {
   const isEnabled = (id) => {
     if (!enabledModules) return true;
     return enabledModules instanceof Set ? enabledModules.has(id) : enabledModules.includes(id);
@@ -258,7 +121,7 @@ export default function ModuleInstructionsEditor({ modules = [], enabledModules,
             )}
           </summary>
           <div className="p-3 pt-1">
-            <ModuleSection mod={mod} value={value} scenarioDefaults={scenarioDefaults} scenarioContext={scenarioContext} onChange={onChange} />
+            <ModuleSection mod={mod} value={value} scenarioDefaults={scenarioDefaults} onChange={onChange} />
           </div>
         </details>
       ))}

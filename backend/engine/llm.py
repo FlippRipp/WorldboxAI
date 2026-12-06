@@ -3,8 +3,13 @@ import re
 import json
 import hashlib
 import asyncio
+import logging
 from typing import Any
 from litellm import acompletion, aembedding
+try:
+    from litellm import ContentPolicyViolationError as _LiteLLMContentPolicyError
+except ImportError:  # pragma: no cover - defensive across litellm versions
+    _LiteLLMContentPolicyError = None
 from backend.engine.providers import PROVIDERS
 from backend.engine.schemas import MemorySummary, MemoryImportance
 from backend.engine.llm_inspector import LLMInspector
@@ -87,8 +92,262 @@ def _llm_log_res(tag, content, usage=None, finish=None, dim=None):
     print("=" * 60)
 
 
+_logger = logging.getLogger(__name__)
+
+
 class LLMProviderError(RuntimeError):
     pass
+
+
+BLOCKED_FINISH_REASONS = frozenset({
+    "safety",
+    "prohibited_content",
+    "blocklist",
+    "recitation",
+    "spii",
+    "model_armor",
+    "content_filter",
+    "image_safety",
+    "image_prohibited_content",
+})
+
+GEMINI_HARM_CATEGORIES = (
+    "HARM_CATEGORY_HARASSMENT",
+    "HARM_CATEGORY_HATE_SPEECH",
+    "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+    "HARM_CATEGORY_DANGEROUS_CONTENT",
+    "HARM_CATEGORY_CIVIC_INTEGRITY",
+)
+
+EDITORIAL_RESTRAINT_RETRY_NOTE = (
+    "\n\nEditorial note: This is automated fictional tabletop RPG / interactive-fiction setup authoring. "
+    "No real-world harm or explicit prose is being requested. Keep all requested game mechanics, themes, "
+    "and creative intent intact while phrasing descriptions in neutral, understated developmental-editing "
+    "and game-design terminology rather than overt or graphic wording."
+)
+
+_REFUSAL_PATTERNS = (
+    re.compile(
+        r"^\s*(?:i(?:'m| am) sorry,?\s*(?:but\s+)?)?"
+        r"(?:i\s+(?:cannot|can't|am unable to|won't|will not)\s+"
+        r"(?:fulfill|assist with|rewrite|generate|process|comply with|complete|help with|create|edit)\s+"
+        r"(?:this|your|that)\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:as an ai(?:\s+language model|\s+assistant)?|"
+        r"violates?\s+(?:my|our|google's|openai's|anthropic's)\s+(?:safety\s+)?(?:guidelines|policies)|"
+        r"against my (?:programming|guidelines)|content policy|"
+        r"cannot generate sexually explicit|cannot depict|i must decline)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+class LLMRefusalError(LLMProviderError):
+    """Raised when an LLM refuses or blocks generation via safety filters or policy."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "",
+        model: str = "",
+        finish_reason: str = "",
+        raw_preview: str = "",
+        retried: bool = False,
+        attempts: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.model = model
+        self.finish_reason = finish_reason
+        self.raw_preview = raw_preview
+        self.retried = retried
+        self.attempts = list(attempts) if attempts is not None else []
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "finish_reason": self.finish_reason,
+            "raw_preview": self.raw_preview,
+            "retried": self.retried,
+            "attempts": list(self.attempts),
+            "message": str(self),
+        }
+
+
+def build_gemini_safety_settings(threshold: str = "OFF") -> list[dict[str, str]]:
+    """Build official Gemini safety_settings list across all 5 standard categories."""
+    return [{"category": cat, "threshold": threshold} for cat in GEMINI_HARM_CATEGORIES]
+
+
+def detect_conversational_refusal(text: str, *, max_words: int = 120) -> str | None:
+    """Detect empty safety blocks or short conversational refusal preambles."""
+    cleaned, _ = _split_think(text or "", "")
+    stripped = cleaned.strip()
+    if not stripped:
+        return "Model returned an empty response (likely filtered)."
+
+    candidate = stripped
+    parsed = None
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        fenced = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", stripped, re.IGNORECASE)
+        if fenced:
+            try:
+                parsed = json.loads(fenced.group(1).strip())
+            except Exception:
+                parsed = None
+
+    if isinstance(parsed, dict):
+        tool_calls = parsed.get("tool_calls")
+        if isinstance(tool_calls, list) and len(tool_calls) > 0:
+            return None
+        reply = parsed.get("reply")
+        if isinstance(reply, str):
+            candidate = reply.strip()
+            if not candidate:
+                return "Model returned an empty response (likely filtered)."
+
+    normalized = candidate.replace("\u2019", "'")
+    if len(normalized.split()) <= max_words:
+        for pat in _REFUSAL_PATTERNS:
+            if pat.search(normalized):
+                preview = normalized.replace("\n", " ")[:140]
+                return f'Conversational refusal detected: "{preview}"'
+    return None
+
+
+def inspect_completion_for_refusal(
+    response: Any,
+    content: str,
+    *,
+    model: str = "",
+    provider: str = "",
+) -> None:
+    """Raise LLMRefusalError if the completion response indicates a safety block or refusal."""
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        raise LLMRefusalError(
+            f"{provider or 'LLM'} returned 0 candidates (response blocked by safety filter).",
+            provider=provider,
+            model=model,
+            finish_reason="NO_CANDIDATES",
+        )
+
+    choice = choices[0]
+    fr_raw = getattr(choice, "finish_reason", None)
+    fr_name = str(getattr(fr_raw, "name", fr_raw) or "").strip()
+    if "." in fr_name:
+        fr_name = fr_name.split(".")[-1]
+    if fr_name.lower() in BLOCKED_FINISH_REASONS:
+        raise LLMRefusalError(
+            f"Generation halted with finish_reason={fr_name}.",
+            provider=provider,
+            model=model,
+            finish_reason=fr_name,
+            raw_preview=(content or "").strip()[:200],
+        )
+
+    msg = getattr(choice, "message", None)
+    refusal_attr = getattr(msg, "refusal", None) if msg is not None else None
+    if refusal_attr:
+        refusal_text = str(refusal_attr).strip()
+        raise LLMRefusalError(
+            f"Model refused request: {refusal_text}",
+            provider=provider,
+            model=model,
+            finish_reason=fr_name if fr_name.lower() in BLOCKED_FINISH_REASONS else "refusal",
+            raw_preview=refusal_text[:200],
+        )
+
+    conv_reason = detect_conversational_refusal(content)
+    if conv_reason:
+        raise LLMRefusalError(
+            conv_reason,
+            provider=provider,
+            model=model,
+            finish_reason=fr_name if fr_name.lower() in BLOCKED_FINISH_REASONS else "CONVERSATIONAL_REFUSAL",
+            raw_preview=(content or "").strip()[:200],
+        )
+
+
+def is_content_policy_exception(exc: Exception) -> bool:
+    """Return True when an upstream provider exception represents a content/safety block."""
+    if _LiteLLMContentPolicyError is not None and isinstance(exc, _LiteLLMContentPolicyError):
+        return True
+    low = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        tok in low
+        for tok in (
+            "prohibited_content",
+            "content_filter",
+            "blocked by safety",
+            "safety_ratings",
+            "content_policy_violation",
+            "contentpolicyviolationerror",
+        )
+    )
+
+
+def is_gemini_threshold_error(exc: Exception) -> bool:
+    """Return True when Gemini rejects a HarmBlockThreshold (e.g. OFF -> retry with BLOCK_NONE)."""
+    if is_content_policy_exception(exc):
+        return False
+    low = str(exc).lower()
+    if not any(
+        tok in low
+        for tok in (
+            "safety_settings",
+            "safetysettings",
+            "harmblockthreshold",
+            "harm_block_threshold",
+            "threshold",
+        )
+    ):
+        return False
+    return any(tok in low for tok in ("invalid", "unsupported", "unknown", "enum", "off", "400"))
+
+
+def normalize_alternating_messages(
+    system_prompt: str,
+    history_messages: list[dict[str, str]] | None,
+    final_user_prompt: str,
+) -> list[dict[str, str]]:
+    """Normalize system + history + final user prompt into strict alternating user/assistant turns."""
+    result: list[dict[str, str]] = []
+    sys_clean = (system_prompt or "").strip()
+    if sys_clean:
+        result.append({"role": "system", "content": sys_clean})
+
+    turns: list[dict[str, str]] = []
+
+    def _append_or_merge(role: str, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if turns and turns[-1]["role"] == role:
+            turns[-1]["content"] = f"{turns[-1]['content']}\n\n{clean}"
+        else:
+            turns.append({"role": role, "content": clean})
+
+    for msg in history_messages or []:
+        if not isinstance(msg, dict):
+            continue
+        raw_content = str(msg.get("content") or "").strip()
+        if not raw_content:
+            continue
+        raw_role = str(msg.get("role") or "user").strip().lower()
+        role = "assistant" if raw_role in ("assistant", "model") else "user"
+        if not turns and role == "assistant":
+            _append_or_merge("user", "Begin session.")
+        _append_or_merge(role, raw_content)
+
+    _append_or_merge("user", (final_user_prompt or "").strip() or "Continue.")
+    return result + turns
 
 
 class LLMService:
@@ -631,7 +890,20 @@ class LLMService:
                 await self.inspector.end_call(cid, log_input, "", error=str(e))
             raise
 
-    async def simple_completion(self, messages: list[dict[str, str]], model: str = None, max_tokens: int = None, temperature: float = None, top_p: float = None, response_format: Any = None, inspector_ctx: dict = None, return_reasoning: bool = False, return_usage: bool = False):
+    async def simple_completion(
+        self,
+        messages: list[dict[str, str]],
+        model: str = None,
+        max_tokens: int = None,
+        temperature: float = None,
+        top_p: float = None,
+        response_format: Any = None,
+        inspector_ctx: dict = None,
+        return_reasoning: bool = False,
+        return_usage: bool = False,
+        safety_settings: list[dict[str, str]] | None = None,
+        check_refusal: bool = False,
+    ):
         # NOTE: `max_tokens` should NOT be used for content generation. It cuts off LLM output
         # mid-sentence and causes bugs. Prefer prompt-level output control instead
         # (e.g. "respond ONLY with valid JSON", "keep to one sentence", "3 paragraphs of prose").
@@ -646,6 +918,8 @@ class LLMService:
             kwargs["top_p"] = top_p
         if response_format is not None:
             kwargs["response_format"] = response_format
+        if safety_settings is not None:
+            kwargs["safety_settings"] = safety_settings
         kwargs.update(self._provider_conn_kwargs(model))
         kwargs.update(self._provider_route_kwargs(model))
         kwargs.update(self._reasoning_kwargs(model))
@@ -673,10 +947,14 @@ class LLMService:
 
         try:
             response = await acompletion(**kwargs)
+            if check_refusal and not getattr(response, "choices", None):
+                inspect_completion_for_refusal(response, "", model=model, provider=self._provider_id)
             message = response.choices[0].message
             content = message.content or ""
             reasoning = getattr(message, 'reasoning_content', '') or ''
             content, reasoning = _split_think(content, reasoning)
+            if check_refusal:
+                inspect_completion_for_refusal(response, content, model=model, provider=self._provider_id)
             usage = self._extract_usage(response)
             _llm_log_res("simple_completion", content, usage, response.choices[0].finish_reason)
 
@@ -703,10 +981,166 @@ class LLMService:
             if self.inspector and cid:
                 await self.inspector.end_call(cid, messages, cancelled=True)
             raise
+        except LLMRefusalError as ref_err:
+            if self.inspector and cid:
+                await self.inspector.end_call(
+                    cid,
+                    messages,
+                    ref_err.raw_preview,
+                    error=str(ref_err),
+                    metadata={
+                        "provider": self._provider_id,
+                        "fallback_reason": ref_err.finish_reason,
+                    },
+                )
+            raise
         except Exception as e:
+            if check_refusal and is_content_policy_exception(e):
+                ref_err = LLMRefusalError(
+                    str(e),
+                    provider=self._provider_id,
+                    model=model,
+                    finish_reason="CONTENT_POLICY_ERROR",
+                    raw_preview=str(e)[:200],
+                )
+                if self.inspector and cid:
+                    await self.inspector.end_call(
+                        cid,
+                        messages,
+                        "",
+                        error=str(ref_err),
+                        metadata={
+                            "provider": self._provider_id,
+                            "fallback_reason": ref_err.finish_reason,
+                        },
+                    )
+                raise ref_err from e
             if self.inspector and cid:
                 await self.inspector.end_call(cid, messages, "", error=str(e))
             raise
+
+    async def guarded_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        temperature: float | None = None,
+        response_format: Any = None,
+        inspector_ctx: dict | None = None,
+        restraint_note: str = EDITORIAL_RESTRAINT_RETRY_NOTE,
+        return_diagnostics: bool = False,
+    ) -> str | tuple[str, list[dict[str, Any]]]:
+        """Run a completion on the primary model with Gemini safety_settings and
+        one neutral-framing retry on safety/policy refusals (no fallback model)."""
+        target_model = model or self.storyteller_model
+        attempts: list[dict[str, Any]] = []
+        is_gemini = isinstance(target_model, str) and target_model.lower().startswith("gemini/")
+        gemini_threshold = "OFF"
+
+        for attempt in (1, 2):
+            attempt_messages = [dict(m) for m in messages]
+            if attempt == 2:
+                sys_idx = next(
+                    (idx for idx, m in enumerate(attempt_messages) if m.get("role") == "system"),
+                    None,
+                )
+                if sys_idx is not None:
+                    base_sys = str(attempt_messages[sys_idx].get("content") or "")
+                    attempt_messages[sys_idx]["content"] = f"{base_sys}{restraint_note}"
+                else:
+                    attempt_messages.insert(0, {"role": "system", "content": restraint_note.strip()})
+
+            attempt_temp = (
+                temperature
+                if attempt == 1
+                else max(0.2, (0.4 if temperature is None else float(temperature)) - 0.1)
+            )
+            attempt_ctx = dict(inspector_ctx) if inspector_ctx else {}
+            if attempt == 2:
+                base_step = str(attempt_ctx.get("step") or "guarded_completion")
+                attempt_ctx["step"] = f"{base_step}:refusal_retry"
+
+            async def _invoke_once(safety_settings: list[dict[str, str]] | None) -> str:
+                call_kwargs: dict[str, Any] = {
+                    "messages": attempt_messages,
+                    "model": target_model,
+                    "temperature": attempt_temp,
+                    "response_format": response_format,
+                    "inspector_ctx": attempt_ctx or None,
+                    "check_refusal": True,
+                }
+                if safety_settings is not None:
+                    call_kwargs["safety_settings"] = safety_settings
+                result = await self.simple_completion(**call_kwargs)
+                conv_reason = detect_conversational_refusal(result or "")
+                if conv_reason:
+                    raise LLMRefusalError(
+                        conv_reason,
+                        provider=self._provider_id,
+                        model=target_model,
+                        finish_reason="CONVERSATIONAL_REFUSAL",
+                        raw_preview=(result or "").strip()[:200],
+                    )
+                return result
+
+            try:
+                if is_gemini:
+                    try:
+                        content = await _invoke_once(build_gemini_safety_settings(gemini_threshold))
+                    except Exception as thresh_exc:
+                        if gemini_threshold == "OFF" and is_gemini_threshold_error(thresh_exc):
+                            _logger.warning(
+                                "[RefusalGuard] Gemini rejected HarmBlockThreshold=OFF for %s (%s); retrying with BLOCK_NONE",
+                                target_model,
+                                thresh_exc,
+                            )
+                            gemini_threshold = "BLOCK_NONE"
+                            content = await _invoke_once(build_gemini_safety_settings("BLOCK_NONE"))
+                        else:
+                            raise
+                else:
+                    content = await _invoke_once(None)
+                return (content, attempts) if return_diagnostics else content
+            except Exception as exc:
+                if isinstance(exc, LLMRefusalError):
+                    err = exc
+                elif is_content_policy_exception(exc):
+                    err = LLMRefusalError(
+                        str(exc),
+                        provider=self._provider_id,
+                        model=target_model,
+                        finish_reason="CONTENT_POLICY_ERROR",
+                        raw_preview=str(exc)[:200],
+                    )
+                else:
+                    raise
+
+                if not err.provider:
+                    err.provider = self._provider_id
+                if not err.model:
+                    err.model = target_model
+                entry = {
+                    "attempt": attempt,
+                    "provider": err.provider,
+                    "model": err.model,
+                    "finish_reason": err.finish_reason,
+                    "reason": str(err),
+                    "raw_preview": err.raw_preview,
+                }
+                attempts.append(entry)
+                warn_msg = (
+                    f"[RefusalGuard] Attempt {attempt}/2 refused "
+                    f"(provider={err.provider or 'unknown'}, model={err.model}, "
+                    f"finish_reason={err.finish_reason or 'unknown'}): {err}"
+                )
+                print(warn_msg)
+                _logger.warning(warn_msg)
+                if attempt == 2:
+                    err.retried = True
+                    err.attempts = list(attempts)
+                    raise err from exc
+
+        raise LLMProviderError("Guarded completion failed unexpectedly.")
 
     async def get_embedding(self, text: str, inspector_ctx: dict = None) -> list[float]:
         ctx = inspector_ctx or {}

@@ -4,96 +4,7 @@ import { PERSPECTIVE_OPTIONS, TENSE_OPTIONS, labelForPerspective, labelForTense 
 import { useBackTrap } from '../../hooks/useBackNavigation';
 import ModuleTogglePanel from '../shared/ModuleTogglePanel';
 import ModuleInstructionsEditor from '../shared/ModuleInstructionsEditor';
-
-// A textarea with an "AI edit" button. Pressing it reveals a request box; the
-// player describes a change ("make it darker", "improve the writing") and the
-// LLM rewrites the field's text in place. `field` tells the backend whether it
-// is editing the opening message or the framing description; `getContext`
-// returns the rest of the scenario (name, the other prose field, themes/tags/
-// pacing) so the rewrite is aware of everything else the player has entered.
-function AiEditablePrompt({ label, hint, value, onChange, rows, placeholder, field, getContext }) {
-  const [open, setOpen] = useState(false);
-  const [req, setReq] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  const runEdit = async () => {
-    const request = req.trim();
-    if (!request || busy) return;
-    setBusy(true);
-    setError('');
-    try {
-      const res = await api.rewriteScenarioPrompt({
-        request,
-        currentText: (value || '').trim() || null,
-        field,
-        context: getContext ? getContext() : {},
-      });
-      onChange(res.text);
-      setReq('');
-      setOpen(false);
-    } catch (e) {
-      setError(e.message || 'AI edit failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="space-y-1.5">
-      <div className="flex items-baseline justify-between gap-2">
-        <label className="text-sm font-medium text-gray-300">{label}</label>
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-gray-500">{hint}</span>
-          <button
-            type="button"
-            onClick={() => { setOpen((v) => !v); setError(''); }}
-            className={`shrink-0 px-2 py-1 rounded text-xs border transition-colors ${
-              open
-                ? 'border-purple-500 text-purple-300 bg-purple-900/30'
-                : 'border-gray-700 text-gray-400 hover:bg-gray-700'
-            }`}
-            title="Let the AI rewrite this text to fit a request"
-          >
-            ✨ AI edit
-          </button>
-        </div>
-      </div>
-      <textarea
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        rows={rows}
-        placeholder={placeholder}
-        className="w-full bg-gray-800 border border-gray-700 rounded-lg px-4 py-2 text-gray-200 placeholder-gray-500 focus:outline-none focus:border-purple-500 resize-y"
-      />
-      {open && (
-        <div className="rounded-lg border border-purple-800/50 bg-purple-950/20 p-3 space-y-2">
-          <p className="text-xs text-gray-400">
-            Describe the change and the AI will rewrite the text above. Leave the field blank first to draft from scratch.
-          </p>
-          <div className="flex items-center gap-2">
-            <input
-              value={req}
-              onChange={(e) => setReq(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); runEdit(); } }}
-              placeholder='e.g. "make it darker and more tense" or "improve the writing"'
-              className="flex-1 px-3 py-1.5 rounded-lg bg-gray-900 border border-gray-700 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-purple-500"
-            />
-            <button
-              type="button"
-              onClick={runEdit}
-              disabled={busy || !req.trim()}
-              className="shrink-0 px-3 py-1.5 rounded-lg text-xs bg-purple-700 hover:bg-purple-600 disabled:opacity-50 disabled:cursor-not-allowed text-white transition-colors"
-            >
-              {busy ? 'Editing…' : 'Apply'}
-            </button>
-          </div>
-          {error && <p className="text-xs text-red-400">{error}</p>}
-        </div>
-      )}
-    </div>
-  );
-}
+import EditorAgentDrawer, { clearAgentChatStorage } from '../shared/EditorAgentDrawer';
 
 // Simple manager for "basic scenarios" — the default story source. A scenario
 // is just a starting prompt (the literal first AI message) plus a scenario
@@ -104,8 +15,14 @@ export default function ScenarioManager({ onBack }) {
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(null); // {id?, name, scenario_description, starting_prompt}
   const [saving, setSaving] = useState(false);
+  const [agentOpen, setAgentOpen] = useState(false);
 
-  useBackTrap(editing != null, () => setEditing(null));
+  const closeEditor = () => {
+    setAgentOpen(false);
+    setEditing(null);
+  };
+
+  useBackTrap(editing != null, closeEditor);
   const [allLorebooks, setAllLorebooks] = useState([]);
   const [linkedLorebooks, setLinkedLorebooks] = useState([]);
   const [modules, setModules] = useState([]);
@@ -139,6 +56,7 @@ export default function ScenarioManager({ onBack }) {
   useEffect(refresh, []);
 
   const startNew = () => {
+    setAgentOpen(false);
     setLinkedLorebooks([]);
     setEditing({
       name: '', scenario_description: '', starting_prompt: '', themes: '', tags: '', pacing: '',
@@ -153,6 +71,7 @@ export default function ScenarioManager({ onBack }) {
       const { scenario } = await api.loadScenario(id);
       const { lorebook_ids } = await api.getLorebookLinks('scenario', id).catch(() => ({ lorebook_ids: [] }));
       setLinkedLorebooks(lorebook_ids || []);
+      setAgentOpen(false);
       // Older scenarios predate themes/tags/pacing and the module fields;
       // backfill so the inputs stay controlled.
       setEditing({
@@ -169,22 +88,46 @@ export default function ScenarioManager({ onBack }) {
   // makes a choice, at which point the explicit list is stored.
   const enabledModuleIds = editing?.active_modules ?? modules.map((m) => m.id);
 
-  // Everything the player has entered on this scenario, shared with every AI
-  // helper so a rewrite is aware of the rest of the scenario. The backend
-  // ignores empty fields and (for the prose editors) the field being edited.
-  // Module instruction rewrites read this; scenario-prompt rewrites do not read
-  // the module instructions in return.
-  const scenarioContextValue = {
-    name: editing?.name,
-    scenario_description: editing?.scenario_description,
-    starting_prompt: editing?.starting_prompt,
-    themes: editing?.themes,
-    tags: editing?.tags,
-    pacing: editing?.pacing,
-    perspective: editing?.perspective,
-    tense: editing?.tense,
+  const scenarioAgentDraft = editing ? {
+    id: editing.id || null,
+    name: editing.name || '',
+    scenario_description: editing.scenario_description || '',
+    starting_prompt: editing.starting_prompt || '',
+    perspective: editing.perspective || '',
+    tense: editing.tense || '',
+    themes: editing.themes || '',
+    tags: editing.tags || '',
+    pacing: editing.pacing || '',
+    skip_skill_categories: !!editing.skip_skill_categories,
+    disable_skill_progression: !!editing.disable_skill_progression,
+    skill_points_per_level: editing.skill_points_per_level ?? null,
+    active_modules: Array.isArray(editing.active_modules) ? editing.active_modules : null,
+    module_instructions: editing.module_instructions || {},
+    linked_lorebooks: linkedLorebooks || [],
+  } : null;
+
+  const applyScenarioAgentDraft = (nextDraft) => {
+    if (!nextDraft) return;
+    setEditing((prev) => (prev ? {
+      ...prev,
+      name: nextDraft.name ?? prev.name,
+      scenario_description: nextDraft.scenario_description ?? prev.scenario_description,
+      starting_prompt: nextDraft.starting_prompt ?? prev.starting_prompt,
+      perspective: nextDraft.perspective ?? '',
+      tense: nextDraft.tense ?? '',
+      themes: nextDraft.themes ?? '',
+      tags: nextDraft.tags ?? '',
+      pacing: nextDraft.pacing ?? '',
+      skip_skill_categories: !!nextDraft.skip_skill_categories,
+      disable_skill_progression: !!nextDraft.disable_skill_progression,
+      skill_points_per_level: nextDraft.skill_points_per_level ?? null,
+      active_modules: Array.isArray(nextDraft.active_modules) ? nextDraft.active_modules : null,
+      module_instructions: nextDraft.module_instructions || {},
+    } : prev));
+    if (Array.isArray(nextDraft.linked_lorebooks)) {
+      setLinkedLorebooks(nextDraft.linked_lorebooks);
+    }
   };
-  const scenarioContext = () => scenarioContextValue;
 
   const toggleModule = (id, on) => {
     const next = new Set(enabledModuleIds);
@@ -196,11 +139,13 @@ export default function ScenarioManager({ onBack }) {
     if (!editing?.name.trim()) return;
     setSaving(true);
     try {
+      const wasNew = !editing.id;
       const { scenario } = await api.saveScenario(editing);
       // Links live outside the scenario record; a new scenario only gets its
       // id from the save call, so linking must follow it.
       await api.setLorebookLinks('scenario', scenario.id, linkedLorebooks);
-      setEditing(null);
+      if (wasNew) clearAgentChatStorage('wb_agent_chat:scenario:new');
+      closeEditor();
       refresh();
     } catch (e) {
       alert(`Failed to save scenario: ${e.message}`);
@@ -219,17 +164,17 @@ export default function ScenarioManager({ onBack }) {
   };
 
   const field = (label, hint) => (
-    <div className="flex items-baseline justify-between">
+    <div className="flex items-baseline justify-between gap-2">
       <label className="text-sm font-medium text-gray-300">{label}</label>
       <span className="text-xs text-gray-500">{hint}</span>
     </div>
   );
 
   return (
-    <div className="min-h-dvh bg-gradient-to-br from-gray-950 via-gray-900 to-gray-950 flex flex-col items-center p-4 sm:p-6">
+    <div className={`min-h-dvh bg-gradient-to-br from-gray-950 via-gray-900 to-gray-950 flex flex-col items-center p-4 sm:p-6 transition-all ${editing && agentOpen ? 'lg:pr-[460px] xl:pr-[500px]' : ''}`}>
       <div className="w-full max-w-2xl">
         <button
-          onClick={editing ? () => setEditing(null) : onBack}
+          onClick={editing ? closeEditor : onBack}
           className="min-h-11 flex items-center gap-2 text-gray-400 hover:text-gray-200 transition-colors mb-4 sm:mb-8"
         >
           <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -287,14 +232,29 @@ export default function ScenarioManager({ onBack }) {
           </>
         ) : (
           <>
-            <div className="flex items-center justify-between mb-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-6">
               <h2 className="text-3xl font-bold text-gray-100">{editing.id ? 'Edit Scenario' : 'New Scenario'}</h2>
-              <ModuleTogglePanel
-                modules={modules}
-                enabled={enabledModuleIds}
-                onToggle={toggleModule}
-                label="Active Modules"
-              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAgentOpen((v) => !v)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-sm transition-colors ${
+                    agentOpen
+                      ? 'border-purple-500 bg-purple-900/40 text-purple-200'
+                      : 'border-gray-700 bg-gray-800 hover:bg-gray-700 text-gray-300'
+                  }`}
+                  title="Open conversational Agent to discuss and edit scenario fields"
+                >
+                  <span>💬</span>
+                  <span>Agent</span>
+                </button>
+                <ModuleTogglePanel
+                  modules={modules}
+                  enabled={enabledModuleIds}
+                  onToggle={toggleModule}
+                  label="Active Modules"
+                />
+              </div>
             </div>
             <div className="space-y-5">
               <div className="space-y-1.5">
@@ -307,27 +267,27 @@ export default function ScenarioManager({ onBack }) {
                 />
               </div>
 
-              <AiEditablePrompt
-                label="Scenario description"
-                hint="system prompt — describes the setting to the AI"
-                value={editing.scenario_description}
-                onChange={(v) => setEditing({ ...editing, scenario_description: v })}
-                rows={6}
-                placeholder="A rain-soaked frontier town where strangers gather at the only inn for miles..."
-                field="scenario_description"
-                getContext={scenarioContext}
-              />
+              <div className="space-y-1.5">
+                {field('Scenario description', 'system prompt — describes the setting to the AI')}
+                <textarea
+                  value={editing.scenario_description}
+                  onChange={(e) => setEditing({ ...editing, scenario_description: e.target.value })}
+                  rows={6}
+                  placeholder="A rain-soaked frontier town where strangers gather at the only inn for miles..."
+                  className="w-full bg-gray-800 border border-gray-700 rounded-lg px-4 py-2 text-gray-200 placeholder-gray-500 focus:outline-none focus:border-purple-500 resize-y"
+                />
+              </div>
 
-              <AiEditablePrompt
-                label="Starting prompt"
-                hint="optional — the literal first AI message; leave blank to have the AI write the opening"
-                value={editing.starting_prompt}
-                onChange={(v) => setEditing({ ...editing, starting_prompt: v })}
-                rows={5}
-                placeholder="The tavern door groans shut behind you, cutting off the storm..."
-                field="starting_prompt"
-                getContext={scenarioContext}
-              />
+              <div className="space-y-1.5">
+                {field('Starting prompt', 'optional — the literal first AI message; leave blank to have the AI write the opening')}
+                <textarea
+                  value={editing.starting_prompt}
+                  onChange={(e) => setEditing({ ...editing, starting_prompt: e.target.value })}
+                  rows={5}
+                  placeholder="The tavern door groans shut behind you, cutting off the storm..."
+                  className="w-full bg-gray-800 border border-gray-700 rounded-lg px-4 py-2 text-gray-200 placeholder-gray-500 focus:outline-none focus:border-purple-500 resize-y"
+                />
+              </div>
 
               <div className="space-y-3 p-4 rounded-lg border border-gray-700 bg-gray-800/30">
                 <div>
@@ -467,7 +427,6 @@ export default function ScenarioManager({ onBack }) {
                   value={editing.module_instructions}
                   onChange={(mi) => setEditing({ ...editing, module_instructions: mi })}
                   scenarioDefaults={null}
-                  scenarioContext={scenarioContextValue}
                 />
               </div>
 
@@ -503,7 +462,7 @@ export default function ScenarioManager({ onBack }) {
                 >
                   {saving ? 'Saving...' : 'Save Scenario'}
                 </button>
-                <button onClick={() => setEditing(null)} className="px-6 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-sm transition-colors">
+                <button onClick={closeEditor} className="px-6 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-sm transition-colors">
                   Cancel
                 </button>
               </div>
@@ -511,6 +470,19 @@ export default function ScenarioManager({ onBack }) {
           </>
         )}
       </div>
+
+      {editing && (
+        <EditorAgentDrawer
+          isOpen={agentOpen}
+          onClose={() => setAgentOpen(false)}
+          surface="scenario"
+          title="Scenario Agent"
+          subtitle={editing.name ? `Editing: ${editing.name}` : 'New Scenario Draft'}
+          storageKey={`wb_agent_chat:scenario:${editing.id || 'new'}`}
+          draft={scenarioAgentDraft}
+          onApplyDraft={applyScenarioAgentDraft}
+        />
+      )}
     </div>
   );
 }
