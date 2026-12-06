@@ -29,6 +29,30 @@ def sanitize_module_instructions(value: Any) -> dict[str, dict[str, str]]:
     return out
 
 
+def resolve_scenario_module_instructions(
+    scenario_copy: Any,
+    scenario_store: Any = None,
+) -> dict[str, dict[str, str]]:
+    """Return a save's scenario module-instruction baseline.
+
+    Prefers the live library scenario matched by scenario_copy['id'] so edits
+    or deletions of custom instructions propagate to existing saves' reset
+    buttons; falls back to the frozen creation-time copy if the scenario has
+    no id, no store is available, or the live scenario is missing/unreadable.
+    """
+    if not isinstance(scenario_copy, dict):
+        return {}
+    scenario_id = scenario_copy.get("id")
+    if scenario_store is not None and isinstance(scenario_id, str) and scenario_id.strip():
+        try:
+            live = scenario_store.load_scenario(scenario_id.strip())
+        except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError):
+            live = None
+        if isinstance(live, dict):
+            return sanitize_module_instructions(live.get("module_instructions"))
+    return sanitize_module_instructions(scenario_copy.get("module_instructions"))
+
+
 class GameSessionManager:
     """Owns the active local play session and bridges saves to engine state."""
 

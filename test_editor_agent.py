@@ -476,3 +476,75 @@ def test_editor_agent_character_surface_and_refusal_behaviors(tmp_path, monkeypa
 
     assert client.post("/api/editor-agent/chat", json={"surface": "scenario", "message": "   "}).status_code == 400
     assert client.post("/api/editor-agent/chat", json={"surface": "bogus", "message": "hi"}).status_code == 422
+
+
+def test_editor_agent_story_settings_reset_follows_live_scenario(tmp_path, monkeypatch):
+    client, _, scen_store, _, _ = _make_setup(tmp_path, monkeypatch)
+    scen = scen_store.save_scenario({
+        "name": "Clockwork Harbor",
+        "scenario_description": "Steampunk docks.",
+        "active_modules": ["wb_core_rpg"],
+        "module_instructions": {"wb_core_rpg": {"skill_options": "Steam-powered crafts only."}},
+    })
+    create_res = client.post("/api/saves", json={
+        "save_id": "harbor_run",
+        "scenario_id": scen["id"],
+        "active_modules": ["wb_core_rpg"],
+        "module_instructions": {"wb_core_rpg": {"skill_options": "Custom save override."}},
+    })
+    assert create_res.status_code == 200
+
+    # Edit the library scenario after save creation; reset_module_instruction should follow it.
+    updated_scen = scen_store.save_scenario({
+        **scen,
+        "module_instructions": {"wb_core_rpg": {"skill_options": "Clockwork and alchemy only."}},
+    })
+
+    step_r = {"i": 0}
+
+    async def reset_to_scenario_flow(messages, **kwargs):
+        step_r["i"] += 1
+        if step_r["i"] == 1:
+            return json.dumps({
+                "tool_calls": [
+                    {
+                        "name": "reset_module_instruction",
+                        "args": {"mod_id": "wb_core_rpg", "slot_id": "skill_options", "to_scenario_default": True},
+                    }
+                ]
+            })
+        return json.dumps({"reply": "Reverted to scenario default.", "quick_replies": []})
+
+    monkeypatch.setattr(server.engine.llm, "simple_completion", reset_to_scenario_flow)
+    res1 = client.post("/api/editor-agent/chat", json={
+        "surface": "story_settings",
+        "message": "Revert skill options to scenario default.",
+        "draft": {
+            "display_name": "harbor_run",
+            "active_modules": ["wb_core_rpg"],
+            "module_instructions": {"wb_core_rpg": {"skill_options": "Custom save override."}},
+        },
+        "meta": {"save_id": "harbor_run"},
+    })
+    assert res1.status_code == 200
+    b1 = res1.json()
+    assert b1["draft"]["module_instructions"]["wb_core_rpg"]["skill_options"] == "Clockwork and alchemy only."
+    assert b1["meta"]["scenario_defaults"] == {"wb_core_rpg": {"skill_options": "Clockwork and alchemy only."}}
+
+    # Clearing custom instructions on the scenario reverts to the built-in default (removing override).
+    scen_store.save_scenario({**updated_scen, "module_instructions": {}})
+    step_r["i"] = 0
+    res2 = client.post("/api/editor-agent/chat", json={
+        "surface": "story_settings",
+        "message": "Revert skill options to scenario default again.",
+        "draft": {
+            "display_name": "harbor_run",
+            "active_modules": ["wb_core_rpg"],
+            "module_instructions": {"wb_core_rpg": {"skill_options": "Clockwork and alchemy only."}},
+        },
+        "meta": {"save_id": "harbor_run"},
+    })
+    assert res2.status_code == 200
+    b2 = res2.json()
+    assert b2["draft"]["module_instructions"] == {}
+    assert b2["meta"]["scenario_defaults"] == {}

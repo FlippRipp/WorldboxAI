@@ -34,7 +34,7 @@ from backend.engine.narrative_voice import (
     resolve_narrative_voice,
     tense_short_label,
 )
-from backend.engine.session import sanitize_module_instructions
+from backend.engine.session import resolve_scenario_module_instructions, sanitize_module_instructions
 
 VALID_SURFACES = ("scenario", "new_story", "story_settings", "character")
 MAX_TOOL_STEPS = 6
@@ -1174,8 +1174,9 @@ def _build_surface_context_and_tools(
         enabled_ids = list(working_draft.get("active_modules") or [])
         scen_copy = session_manager.save_manager.read_scenario_copy(save_id) or {}
         scen_defaults = working_meta.get("scenario_defaults")
-        if scen_defaults is None and isinstance(scen_copy.get("module_instructions"), dict):
-            scen_defaults = sanitize_module_instructions(scen_copy.get("module_instructions"))
+        if scen_defaults is None:
+            scen_defaults = resolve_scenario_module_instructions(scen_copy, scenario_store)
+            working_meta["scenario_defaults"] = scen_defaults
         slots_ctx, slot_labels = _build_instruction_slots_context(
             catalog,
             enabled_ids,

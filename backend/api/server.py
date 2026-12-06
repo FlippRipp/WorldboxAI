@@ -10,7 +10,7 @@ from backend.engine.llm_inspector import LLMInspector
 from backend.engine.llm_call_log import LLMCallLog
 from backend.engine.usage_tracker import UsageLedger
 from backend.engine.log_store import LogStore, install_log_capture
-from backend.engine.session import GameSessionManager, sanitize_module_instructions
+from backend.engine.session import GameSessionManager, resolve_scenario_module_instructions, sanitize_module_instructions
 from backend.engine.settings_registry import SettingsRegistry
 from backend.engine.character_builder import CharacterBuilder
 from backend.engine.scenario import ScenarioStore
@@ -1652,8 +1652,9 @@ def _enforce_instruction_locks(save_id: str, incoming: dict):
 
 @app.get("/api/saves/{save_id}/module-instructions")
 async def get_save_module_instructions(save_id: str):
-    """A save's instruction-slot overrides, plus the values frozen from its
-    scenario at creation (the reset-to-scenario-default baseline)."""
+    """A save's instruction-slot overrides, plus its scenario's current
+    module instructions for the reset-to-scenario-default baseline (falling back
+    to the creation-time copy if the scenario was deleted or has no id)."""
     try:
         instructions = session_manager.get_save_module_instructions(save_id)
         scenario_copy = session_manager.save_manager.read_scenario_copy(save_id)
@@ -1663,7 +1664,7 @@ async def get_save_module_instructions(save_id: str):
         raise HTTPException(status_code=400, detail=str(exc))
     return {
         "module_instructions": instructions,
-        "scenario_module_instructions": sanitize_module_instructions(scenario_copy.get("module_instructions")),
+        "scenario_module_instructions": resolve_scenario_module_instructions(scenario_copy, scenario_store),
     }
 
 

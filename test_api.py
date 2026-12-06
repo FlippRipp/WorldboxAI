@@ -905,7 +905,28 @@ def test_create_save_seeds_module_instructions_from_scenario(tmp_path, monkeypat
     cfgs = session_manager.state["module_configs"]
     assert cfgs["__active_modules__"] == ["wb_core_rpg"]
     assert cfgs["__module_instructions__"] == {"wb_core_rpg": {"skill_categories": "Edited by user."}}
-    # The frozen scenario copy still holds the scenario's own values for reset.
+    # The save's scenario baseline starts equal to the scenario at creation.
+    body = client.get("/api/saves/edited_save/module-instructions").json()
+    assert body["scenario_module_instructions"] == {"wb_core_rpg": {"skill_categories": "Culinary only."}}
+
+    # Updating the library scenario updates existing saves' reset-to-scenario
+    # baseline while keeping the save's own overrides intact.
+    updated = store.save_scenario({
+        **record,
+        "module_instructions": {"wb_core_rpg": {"skill_categories": "Baking only."}},
+    })
+    body = client.get("/api/saves/edited_save/module-instructions").json()
+    assert body["module_instructions"] == {"wb_core_rpg": {"skill_categories": "Edited by user."}}
+    assert body["scenario_module_instructions"] == {"wb_core_rpg": {"skill_categories": "Baking only."}}
+
+    # Clearing custom instructions on the scenario propagates instead of falling
+    # back to the stale creation-time snapshot.
+    store.save_scenario({**updated, "module_instructions": {}})
+    body = client.get("/api/saves/edited_save/module-instructions").json()
+    assert body["scenario_module_instructions"] == {}
+
+    # Deleting the scenario falls back to the save's frozen creation-time copy.
+    store.delete_scenario(record["id"])
     body = client.get("/api/saves/edited_save/module-instructions").json()
     assert body["scenario_module_instructions"] == {"wb_core_rpg": {"skill_categories": "Culinary only."}}
 
