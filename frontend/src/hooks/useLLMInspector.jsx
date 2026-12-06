@@ -1,5 +1,16 @@
 import { createContext, useContext, useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { api } from '../lib/api';
+import { storage } from '../lib/storage';
+
+const VISIBLE_STORAGE_KEY = 'worldbox_llm_inspector_visible';
+
+function readShowFloatingButton() {
+  try {
+    return storage.getItem(VISIBLE_STORAGE_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
 
 // Split into data (calls, open state — changes often) and actions (stable
 // callbacks). App-level consumers that only dispatch (e.g. AppContent wiring
@@ -12,10 +23,17 @@ export function LLMInspectorProvider({ children }) {
   const [calls, setCalls] = useState([]);
   const [isOpen, setIsOpen] = useState(false);
   const [expandedIds, setExpandedIds] = useState(new Set());
+  const [showFloatingButton, setShowFloatingButtonState] = useState(readShowFloatingButton);
   const pollRef = useRef(null);
   const lastIdRef = useRef('');
 
   const togglePanel = useCallback(() => setIsOpen(v => !v), []);
+
+  const setShowFloatingButton = useCallback((value) => {
+    const next = Boolean(value);
+    setShowFloatingButtonState(next);
+    try { storage.setItem(VISIBLE_STORAGE_KEY, next ? 'true' : 'false'); } catch { /* ignore storage errors */ }
+  }, []);
 
   const toggleExpand = useCallback((id) => {
     setExpandedIds(prev => {
@@ -101,13 +119,13 @@ export function LLMInspectorProvider({ children }) {
   }, [poll]);
 
   const actions = useMemo(
-    () => ({ addCall, togglePanel, toggleExpand, clearCalls, setIsOpen }),
-    [addCall, togglePanel, toggleExpand, clearCalls]
+    () => ({ addCall, togglePanel, toggleExpand, clearCalls, setIsOpen, setShowFloatingButton }),
+    [addCall, togglePanel, toggleExpand, clearCalls, setShowFloatingButton]
   );
 
   return (
     <LLMInspectorActionsContext.Provider value={actions}>
-      <LLMInspectorContext.Provider value={{ calls, isOpen, expandedIds, addCall, togglePanel, toggleExpand, clearCalls, setIsOpen }}>
+      <LLMInspectorContext.Provider value={{ calls, isOpen, expandedIds, showFloatingButton, addCall, togglePanel, toggleExpand, clearCalls, setIsOpen, setShowFloatingButton }}>
         {children}
       </LLMInspectorContext.Provider>
     </LLMInspectorActionsContext.Provider>

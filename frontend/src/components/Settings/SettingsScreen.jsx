@@ -12,7 +12,7 @@ const CATEGORIES = [
   { id: 'appearance', label: 'Appearance', icon: '🎨', description: 'Theme colors and presets' },
   { id: 'cheats', label: 'Cheats', icon: '🎲', description: 'Bend the rules — applies to every story' },
   { id: 'bridge', label: 'Remote Bridge', icon: '🔗', description: 'Pair your local AI assistant for same-LAN diagnostics' },
-  { id: 'logs', label: 'Logs', icon: '📜', description: 'Download the LLM call log and dump save states' },
+  { id: 'logs', label: 'Logs', icon: '📜', description: 'Floating LLM inspector toggle, call log downloads, and save-state dumps' },
 ];
 
 export default function SettingsScreen({ onBack }) {

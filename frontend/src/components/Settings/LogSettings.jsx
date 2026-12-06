@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { api } from '../../lib/api';
+import { useLLMInspector } from '../../hooks/useLLMInspector';
 
-// Debug log tools: download the persistent LLM call log (every call the
-// server ever made, as JSONL), and download a selected save's full state
-// as a JSON dump.
+// Debug log tools: toggle the floating LLM inspector button, download the
+// persistent LLM call log (every call the server ever made, as JSONL), and
+// download a selected save's full state as a JSON dump.
 export default function LogSettings() {
+  const { showFloatingButton, setShowFloatingButton } = useLLMInspector();
   const [saves, setSaves] = useState(null);
   const [selectedSave, setSelectedSave] = useState('');
   const [error, setError] = useState('');
@@ -25,6 +27,23 @@ export default function LogSettings() {
   return (
     <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-4 space-y-6">
       <div className="flex items-center justify-between gap-4">
+        <div className="flex flex-col">
+          <span className="text-sm font-medium text-gray-300">Floating LLM inspector</span>
+          <span className="text-xs text-gray-500">Show the draggable LLM call counter button on all screens (saved on this device). On mobile, the inspector stays available in the story drawer even when hidden.</span>
+        </div>
+        <label className="relative inline-flex items-center cursor-pointer flex-shrink-0">
+          <input
+            type="checkbox"
+            checked={showFloatingButton}
+            onChange={(e) => setShowFloatingButton(e.target.checked)}
+            className="sr-only peer"
+            aria-label="Floating LLM inspector"
+          />
+          <div className="w-11 h-6 bg-gray-600 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-purple-600" />
+        </label>
+      </div>
+
+      <div className="border-t border-gray-800 pt-4 flex items-center justify-between gap-4">
         <div className="flex flex-col">
           <span className="text-sm font-medium text-gray-300">LLM call log</span>
           <span className="text-xs text-gray-500">Every LLM call the server has made, with full input and output, as JSONL.</span>

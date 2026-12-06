@@ -1,41 +1,30 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { useLLMInspector } from '../../hooks/useLLMInspector';
-import { useMediaQuery } from '../../hooks/useMediaQuery';
+import { clampInspectorPosition, parseSavedInspectorPosition } from '../../lib/llmInspectorPos';
 import { storage } from '../../lib/storage';
 
 const STORAGE_KEY = 'worldbox_llm_inspector_pos';
 const DRAG_THRESHOLD = 4;
 
-function maxOffsetX() {
-  return Math.max(8, window.innerWidth - 72);
-}
-
 function loadPosition() {
   try {
-    const raw = storage.getItem(STORAGE_KEY);
-    if (raw) {
-      const p = JSON.parse(raw);
-      if (typeof p.x === 'number' && typeof p.y === 'number') {
-        return {
-          x: Math.max(8, Math.min(maxOffsetX(), p.x)),
-          y: Math.max(8, Math.min(window.innerHeight - 60, p.y)),
-        };
-      }
-    }
-  } catch (_) {}
-  return { x: 16, y: 16 };
+    return parseSavedInspectorPosition(
+      storage.getItem(STORAGE_KEY),
+      window.innerWidth,
+      window.innerHeight,
+    );
+  } catch {
+    return parseSavedInspectorPosition(null, window.innerWidth, window.innerHeight);
+  }
 }
 
 function savePosition(pos) {
-  try { storage.setItem(STORAGE_KEY, JSON.stringify(pos)); } catch (_) {}
+  try { storage.setItem(STORAGE_KEY, JSON.stringify(pos)); } catch { /* ignore storage errors */ }
 }
 
 export default function LLMInspectorButton() {
-  // On mobile (< 1024px), the trigger lives inside the Sidebar drawer so this
-  // floating pill never occludes primary bottom-right Save/Send buttons.
-  const isMobile = useMediaQuery('(max-width: 1023px)');
-  const { calls, isOpen, togglePanel } = useLLMInspector();
+  const { calls, isOpen, showFloatingButton, togglePanel } = useLLMInspector();
   const [position, setPosition] = useState(loadPosition);
   const [dragging, setDragging] = useState(false);
   const dragRef = useRef(null);
@@ -56,9 +45,16 @@ export default function LLMInspectorButton() {
         if (dragging === 'pending') setDragging(true);
       }
       if (!dragRef.current.moved) return;
-      const nx = Math.max(8, Math.min(Math.min(400, maxOffsetX()), dragRef.current.posX + dx));
-      const ny = Math.max(8, Math.min(window.innerHeight - 60, dragRef.current.posY + dy));
-      setPosition({ x: nx, y: ny });
+      const rect = buttonRef.current?.getBoundingClientRect();
+      setPosition(
+        clampInspectorPosition(
+          { x: dragRef.current.posX + dx, y: dragRef.current.posY + dy },
+          window.innerWidth,
+          window.innerHeight,
+          rect?.width,
+          rect?.height,
+        ),
+      );
     };
     const onUp = () => {
       const wasTap = dragRef.current && !dragRef.current.moved;
@@ -79,6 +75,24 @@ export default function LLMInspectorButton() {
     };
   }, [dragging, togglePanel]);
 
+  useEffect(() => {
+    const onResize = () => {
+      const rect = buttonRef.current?.getBoundingClientRect();
+      setPosition(prev => {
+        const next = clampInspectorPosition(
+          prev,
+          window.innerWidth,
+          window.innerHeight,
+          rect?.width,
+          rect?.height,
+        );
+        return next.x === prev.x && next.y === prev.y ? prev : next;
+      });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   const onPointerDown = useCallback((e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     dragRef.current = {
@@ -92,7 +106,7 @@ export default function LLMInspectorButton() {
     e.preventDefault();
   }, [position]);
 
-  if (isMobile) return null;
+  if (!showFloatingButton) return null;
 
   const btn = (
     <button
@@ -110,8 +124,8 @@ export default function LLMInspectorButton() {
         }
       `}
       style={{
-        right: position.x,
-        bottom: position.y,
+        right: `calc(${position.x}px + env(safe-area-inset-right, 0px))`,
+        bottom: `calc(${position.y}px + env(safe-area-inset-bottom, 0px))`,
       }}
       title="LLM Call Inspector"
     >

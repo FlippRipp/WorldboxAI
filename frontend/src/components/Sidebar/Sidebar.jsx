@@ -33,7 +33,7 @@ function DrawerLLMInspectorRow({ onCloseDrawer }) {
 
 // Desktop: permanent aside (gated on !isMobile so hidden widgets don't mount
 // or fetch bundles on phones). Mobile: a swipe-dismissible drawer controlled
-// from App, also hosting nav actions and the relocated LLM Inspector trigger.
+// from App, also hosting nav actions and a quick LLM Inspector trigger.
 export default function Sidebar({
   session, modules, gameState, onCommand, generating,
   isMobile = false, drawerOpen, onCloseDrawer,
