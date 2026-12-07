@@ -11,6 +11,11 @@ async function request(path, method = 'GET', body) {
 }
 
 const ROUTER_LABELS = { openrouter: 'OpenRouter', nanogpt: 'NanoGPT' };
+const CONFIDENCE_OPTIONS = [
+  { value: 'confident', label: 'Confident — require high certainty; fall back when unsure' },
+  { value: 'moderate', label: 'Moderately confident — balanced (recommended)' },
+  { value: 'always', label: 'Always — use Jev’s top choice unless unsupported or out of range' },
+];
 
 export default function JevSettings({ activeProvider = '' }) {
   const [config, setConfig] = useState(null);
@@ -27,7 +32,8 @@ export default function JevSettings({ activeProvider = '' }) {
     try {
       const settings = { enabled: config.enabled, rpg_enabled: config.rpg_enabled,
         npc_enabled: config.npc_enabled, plot_enabled: config.plot_enabled,
-        tts_enabled: config.tts_enabled, model: config.model };
+        tts_enabled: config.tts_enabled, model: config.model,
+        confidence_mode: config.confidence_mode || 'moderate' };
       const next = await request('config', 'PUT', {
         ...settings, ...(key ? { api_key: key } : {}),
         ...(remove ? { remove_api_key: true } : {}),
@@ -62,6 +68,14 @@ export default function JevSettings({ activeProvider = '' }) {
           <label key={field} className="flex items-center gap-2"><input type="checkbox" checked={config[field]} disabled={busy}
             onChange={e => setConfig({ ...config, [field]: e.target.checked })} />{label}</label>)}
       </div>
+      <label className="block text-sm text-gray-300">Use Jev when
+        <select value={config.confidence_mode || 'moderate'} disabled={busy}
+          onChange={e => setConfig({ ...config, confidence_mode: e.target.value })}
+          className="block mt-1 w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-gray-200">
+          {CONFIDENCE_OPTIONS.map(opt =>
+            <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+        </select>
+      </label>
       <label className="block text-sm text-gray-300">TypeSafe API key {activeRouterLabel && !config.api_key_set ? '(optional override)' : ''}
         <input type="password" autoComplete="new-password" value={key} disabled={busy} onChange={e => setKey(e.target.value)}
           placeholder={config.api_key_set ? 'Key saved — enter a replacement' : (activeRouterLabel ? `Using ${activeRouterLabel} — enter TypeSafe key only to override` : 'Enter your TypeSafe API key')}
@@ -72,7 +86,7 @@ export default function JevSettings({ activeProvider = '' }) {
         <button disabled={busy || !canTest} onClick={test} className="px-3 py-2 bg-gray-700 rounded text-sm disabled:opacity-40">{config.api_key_set ? 'Test saved key' : 'Test connection'}</button>
         {config.api_key_set && <button disabled={busy} onClick={() => save(true)} className="px-3 py-2 bg-gray-700 rounded text-sm disabled:opacity-40">Remove key</button>}
       </div>
-      <p className="text-xs text-gray-500">Default XP rules use Jev; custom XP rules use your existing judge. A connection test makes one small paid request.</p>
+      <p className="text-xs text-gray-500">Handles both default and custom XP rules (0–50 XP; awards outside that range fall back to your existing judge). A connection test makes one small paid request.</p>
     </>}
     {message && <p role="status" className="text-sm text-gray-300">{message}</p>}
   </section>;

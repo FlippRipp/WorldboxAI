@@ -312,6 +312,15 @@ def test_llm_judge_passes_referee_system_prompt_and_xml_context():
     assert result["module_data"]["wb_core_rpg"]["xp"] == 15
     assert len(calls) == 1
     assert calls[0]["system_prompt"] == backend.RPG_REFEREE_SYSTEM_PROMPT
+    for prompt_text in (
+        backend.RPG_REFEREE_SYSTEM_PROMPT,
+        backend.RPG_SKILL_SYSTEM_PROMPT,
+        backend.RPG_REFUSAL_RETRY_NOTE,
+    ):
+        low = prompt_text.lower()
+        assert "never refuse" not in low
+        assert "moralize" not in low
+        assert "lecture" not in low
     prompt = calls[0]["prompt"]
     assert "<scenario>\nA decadent court of rival covens.\n</scenario>" in prompt
     assert "<world_context>" in prompt and "Coven intrigue." in prompt

@@ -19,8 +19,100 @@ NANOGPT_ENDPOINT = "https://api.nano-gpt.com/api/v1/systemone"
 PRICE_DATE = "2026-10-01"
 INPUT_USD_PER_MILLION = 0.042
 FALLBACK_CONTEXT = ContextVar("jev_fallback_context", default=None)
+DEFAULT_CONFIDENCE_MODE = "moderate"
+CONFIDENCE_MODES = ("confident", "moderate", "always")
+CONFIDENCE_PROFILES = {
+    "confident": {
+        "choice_conf": 0.90,
+        "choice_prob": 0.55,
+        "supported_mass": 0.90,
+        "ordinal_band": 0.90,
+        "ordinal_prob": 0.30,
+        "ordinal_forbidden_max": 0.10,
+        "yes_high": 0.85,
+        "yes_low": 0.15,
+        "no_work": 0.08,
+        "no_work_strict": False,
+        "passive_high": 0.80,
+        "passive_low": 0.25,
+        "feas_same_side": 0.85,
+        "feas_nearby": 0.78,
+        "feas_prob": 0.25,
+        "xp_zero_prob": 0.85,
+        "xp_pos_mass": 0.85,
+        "xp_sel_prob": 0.20,
+        "xp_reason_zero_prob": 0.85,
+        "xp_reason_pos_mass": 0.85,
+        "plot_withhold_prob": 0.65,
+        "plot_non_withhold": 0.85,
+        "plot_sel_prob": 0.55,
+        "npc_none_prob": 0.65,
+        "npc_cand_mass": 0.82,
+        "npc_sel_prob": 0.55,
+        "tts_min_prob": 0.35,
+    },
+    "moderate": {
+        "choice_conf": 0.65,
+        "choice_prob": 0.45,
+        "supported_mass": 0.75,
+        "ordinal_band": 0.75,
+        "ordinal_prob": 0.25,
+        "ordinal_forbidden_max": 0.20,
+        "yes_high": 0.65,
+        "yes_low": 0.35,
+        "no_work": 0.20,
+        "no_work_strict": False,
+        "passive_high": 0.65,
+        "passive_low": 0.35,
+        "feas_same_side": 0.70,
+        "feas_nearby": 0.65,
+        "feas_prob": 0.20,
+        "xp_zero_prob": 0.65,
+        "xp_pos_mass": 0.70,
+        "xp_sel_prob": 0.12,
+        "xp_reason_zero_prob": 0.65,
+        "xp_reason_pos_mass": 0.70,
+        "plot_withhold_prob": 0.60,
+        "plot_non_withhold": 0.80,
+        "plot_sel_prob": 0.50,
+        "npc_none_prob": 0.60,
+        "npc_cand_mass": 0.75,
+        "npc_sel_prob": 0.50,
+        "tts_min_prob": 0.25,
+    },
+    "always": {
+        "choice_conf": 0.0,
+        "choice_prob": 0.0,
+        "supported_mass": 0.0,
+        "ordinal_band": 0.0,
+        "ordinal_prob": 0.0,
+        "ordinal_forbidden_max": 1.0,
+        "yes_high": 0.50,
+        "yes_low": 0.50,
+        "no_work": 0.50,
+        "no_work_strict": True,
+        "passive_high": 0.50,
+        "passive_low": 0.50,
+        "feas_same_side": 0.0,
+        "feas_nearby": 0.0,
+        "feas_prob": 0.0,
+        "xp_zero_prob": 0.0,
+        "xp_pos_mass": 0.0,
+        "xp_sel_prob": 0.0,
+        "xp_reason_zero_prob": 0.0,
+        "xp_reason_pos_mass": 0.0,
+        "plot_withhold_prob": 0.0,
+        "plot_non_withhold": 0.0,
+        "plot_sel_prob": 0.0,
+        "npc_none_prob": 0.0,
+        "npc_cand_mass": 0.0,
+        "npc_sel_prob": 0.0,
+        "tts_min_prob": 0.0,
+    },
+}
 DEFAULTS = {"enabled": False, "rpg_enabled": True, "npc_enabled": True,
-            "plot_enabled": True, "tts_enabled": True, "model": "jev-latest", "api_key": ""}
+            "plot_enabled": True, "tts_enabled": True, "model": "jev-latest",
+            "confidence_mode": DEFAULT_CONFIDENCE_MODE, "api_key": ""}
 
 
 class Uncertain(ValueError):
@@ -57,10 +149,17 @@ class Decision:
     finished: bool = False
     outcome: str = ""
     duration_ms: int | None = None
+    confidence_mode: str = DEFAULT_CONFIDENCE_MODE
+
+    def profile(self) -> dict:
+        return CONFIDENCE_PROFILES.get(self.confidence_mode, CONFIDENCE_PROFILES[DEFAULT_CONFIDENCE_MODE])
 
     def pick(self, key):
         answer = self.answers.get(key, {})
-        if answer.get("type") != "choice" or answer.get("confidence", 0) < 0.90:
+        min_conf = self.profile()["choice_conf"]
+        if answer.get("type") != "choice" or "choice" not in answer:
+            raise Uncertain(self.reason or f"uncertain choice: {key}")
+        if min_conf > 0 and answer.get("confidence", 0) < min_conf:
             raise Uncertain(self.reason or f"uncertain choice: {key}")
         return answer["choice"]
 
@@ -74,14 +173,16 @@ class Decision:
             raise Uncertain(self.reason or f"uncertain choice: {key}")
         return selected, probs, answer.get("confidence", 0)
 
-    def pick_supported(self, key, unsupported=("unsupported", "outside"), min_choice_prob=0.50):
+    def pick_supported(self, key, unsupported=("unsupported", "outside"), min_choice_prob=None):
         selected, probs, conf = self.choice_distribution(key)
         if selected in unsupported:
             return selected
-        if conf >= 0.90:
+        prof = self.profile()
+        if prof["choice_conf"] <= 0 or conf >= prof["choice_conf"]:
             return selected
         supported_mass = 1.0 - sum(probs.get(u, 0.0) for u in unsupported)
-        if supported_mass < 0.90 or probs.get(selected, 0.0) < min_choice_prob:
+        min_prob = prof["choice_prob"] if min_choice_prob is None else min_choice_prob
+        if supported_mass < prof["supported_mass"] or probs.get(selected, 0.0) < min_prob:
             raise Uncertain(self.reason or f"uncertain choice: {key}")
         return selected
 
@@ -89,30 +190,38 @@ class Decision:
         selected, probs, conf = self.choice_distribution(key)
         if selected not in ordered_keys or selected in forbidden:
             raise Uncertain(self.reason or f"uncertain choice: {key}")
-        if conf >= 0.90:
+        prof = self.profile()
+        if prof["choice_conf"] <= 0 or conf >= prof["choice_conf"]:
             return selected
-        if sum(probs.get(f, 0.0) for f in forbidden) > 0.10:
+        if sum(probs.get(f, 0.0) for f in forbidden) > prof["ordinal_forbidden_max"]:
             raise Uncertain(self.reason or f"uncertain choice: {key}")
         idx = ordered_keys.index(selected)
         band = ordered_keys[max(0, idx - radius):idx + radius + 1]
-        if sum(probs.get(k, 0.0) for k in band) < 0.90 or probs.get(selected, 0.0) < 0.30:
+        if sum(probs.get(k, 0.0) for k in band) < prof["ordinal_band"] or probs.get(selected, 0.0) < prof["ordinal_prob"]:
             raise Uncertain(self.reason or f"uncertain choice: {key}")
         return selected
 
-    def yes(self, key, high=0.90, low=0.10):
+    def yes(self, key, high=None, low=None):
         answer = self.answers.get(key, {})
         if answer.get("type") != "noul":
             raise Uncertain(self.reason or f"missing decision: {key}")
+        prof = self.profile()
+        hi = prof["yes_high"] if high is None else high
+        lo = prof["yes_low"] if low is None else low
         probability = answer["noul"]
-        if probability >= high:
+        if probability >= hi:
             return True
-        if probability <= low:
+        if probability < lo if hi == lo else probability <= lo:
             return False
         raise Uncertain(f"uncertain binary decision: {key}")
 
     def no_work(self, key):
         answer = self.answers.get(key, {})
-        return answer.get("type") == "noul" and answer["noul"] <= 0.02
+        if answer.get("type") != "noul":
+            return False
+        prof = self.profile()
+        threshold = prof["no_work"]
+        return answer["noul"] < threshold if prof["no_work_strict"] else answer["noul"] <= threshold
 
     def _estimated_cost_usd(self):
         cost = self.usage.get("cost")
@@ -184,6 +293,8 @@ class JevService:
                                if k in DEFAULTS and type(v) is type(DEFAULTS[k])})
         except (OSError, ValueError):
             pass
+        if config["confidence_mode"] not in CONFIDENCE_PROFILES:
+            config["confidence_mode"] = DEFAULT_CONFIDENCE_MODE
         return config
 
     def _router_connection(self) -> tuple[str, str]:
@@ -252,6 +363,8 @@ class JevService:
                 config[key] = value.strip() if isinstance(value, str) else value
         if not config["model"]:
             raise ValueError("A Jev model is required")
+        if config["confidence_mode"] not in CONFIDENCE_PROFILES:
+            raise ValueError(f"confidence_mode must be one of: {', '.join(CONFIDENCE_MODES)}")
         if updates.get("remove_api_key"):
             config["api_key"] = ""
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -267,8 +380,9 @@ class JevService:
         return self.public_config()
 
     async def decide(self, state, questions, *, module, step, mode="live", inspector=None, test=False):
-        result = Decision(module=module, step=step, inspector=inspector)
         config = self._config()
+        result = Decision(module=module, step=step, inspector=inspector,
+                          confidence_mode=config["confidence_mode"])
         slot = {
             "wb_core_rpg": "rpg_enabled",
             "wb_npc_system": "npc_enabled",

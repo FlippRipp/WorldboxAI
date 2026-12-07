@@ -59,18 +59,25 @@ def test_configuration_is_separate_masked_and_persistent(tmp_path):
     path = tmp_path / 'jev' / 'config.json'
     service = JevService(path)
     assert service.public_config()['enabled'] is False
+    assert service.public_config()['confidence_mode'] == 'moderate'
     assert not path.exists()
-    service.save({'api_key': 'secret', 'rpg_enabled': False})
+    service.save({'api_key': 'secret', 'rpg_enabled': False, 'confidence_mode': 'confident'})
     service.save({'enabled': True})
     reloaded = JevService(path)
     assert reloaded.public_config() == {'enabled': True, 'rpg_enabled': False,
         'npc_enabled': True, 'plot_enabled': True, 'tts_enabled': True,
-        'model': 'jev-latest', 'api_key_set': True}
+        'model': 'jev-latest', 'confidence_mode': 'confident', 'api_key_set': True}
+    reloaded.save({'confidence_mode': 'always'})
+    assert JevService(path).public_config()['confidence_mode'] == 'always'
     assert 'secret' not in json.dumps(reloaded.public_config())
     reloaded.save({'remove_api_key': True})
     assert not reloaded.public_config()['api_key_set']
     with pytest.raises(ValueError):
         reloaded.save({'enabled': 'yes'})
+    with pytest.raises(ValueError):
+        reloaded.save({'confidence_mode': 'reckless'})
+    with pytest.raises(ValueError):
+        reloaded.save({'confidence_mode': 123})
 
 
 @pytest.mark.parametrize('mode,updates,mod', [
@@ -250,9 +257,15 @@ def test_scalar_failure_evidence_keeps_identity_in_narrator_ruling(tmp_path, sou
 
 
 @pytest.mark.parametrize('amount,reason,override,fallback,expected', [
-    ('10', 'success', None, False, 10), ('0', 'routine', None, False, 0),
-    ('outside', 'extraordinary', None, True, 70), ('0', 'success', None, True, 70),
-    ('10', 'success', 'Award 70 XP per challenge.', True, 70)])
+    ('10', 'success', None, False, 10),
+    ('0', 'routine', None, False, 0),
+    ('outside', 'extraordinary', None, True, 70),
+    ('0', 'success', None, True, 70),
+    ('15', 'moderate', 'Award 15 XP for charm.', False, 15),
+    ('0', 'none', 'Award XP only for combat.', False, 0),
+    ('outside', 'exceptional', 'Award 70 XP per challenge.', True, 70),
+    ('0', 'minor', 'Award 70 XP per challenge.', True, 70),
+])
 def test_xp_default_custom_and_single_award(tmp_path, amount, reason, override, fallback, expected):
     backend = load_rpg()
     _, sdk, requests, generated, _ = setup_jev(tmp_path, {'amount': amount, 'reason': reason},
@@ -264,10 +277,13 @@ def test_xp_default_custom_and_single_award(tmp_path, amount, reason, override, 
     run(backend._judge_xp(char, state, {}, sdk))
     assert char.xp == expected
     assert len(generated) == int(fallback)
-    assert len(requests) == (0 if override else 1)
+    assert len(requests) == 1
+    if override:
+        assert override in requests[0]['state']['task']
+        assert {'none', 'moderate'} <= set(requests[0]['questions']['reason']['criteria'])
 
 
-@pytest.mark.parametrize('probability,expected_calls', [(0.01, 0), (0.03, 1), (0.5, 1), (1, 1)])
+@pytest.mark.parametrize('probability,expected_calls', [(0.01, 0), (0.15, 0), (0.25, 1), (0.5, 1), (1, 1)])
 def test_external_event_screen_preserves_full_scene(tmp_path, probability, expected_calls):
     backend = load_rpg()
     _, sdk, requests, generated, _ = setup_jev(tmp_path, {'events': probability},
@@ -394,9 +410,16 @@ def test_choice_uncertainty_nonfinite_and_inconsistent_ruling(tmp_path):
     assert run(backend._assess_action('Fly', backend.Character.from_dict(_char()), {}, sdk)) == {}
     assert len(generated) == 1
     from backend.engine.jev import Decision
-    d = Decision(answers={'pick': {'type': 'choice', 'choice': 'a', 'confidence': 0.89}})
+    d_conf = Decision(answers={'pick': {'type': 'choice', 'choice': 'a', 'confidence': 0.89}},
+                      confidence_mode='confident')
     with pytest.raises(Uncertain):
-        d.pick('pick')
+        d_conf.pick('pick')
+    d_mod = Decision(answers={'pick': {'type': 'choice', 'choice': 'a', 'confidence': 0.64}})
+    with pytest.raises(Uncertain):
+        d_mod.pick('pick')
+    d_always = Decision(answers={'pick': {'type': 'choice', 'choice': 'a', 'confidence': 0.05}},
+                        confidence_mode='always')
+    assert d_always.pick('pick') == 'a'
 
 
 def test_failed_grounding_falls_back_before_practice_update(tmp_path):
@@ -787,6 +810,155 @@ def test_npc_introduce_realistic_multi_bucket_distributions(tmp_path):
     assert v3 is None
     v4, _ = run(jev_tasks.introduce(sdk, state, candidates, 'Weak none scene.'))
     assert v4 is None
+
+
+def test_confidence_modes_control_yes_no_work_and_pick_thresholds(tmp_path):
+    backend = load_rpg()
+    skills = {'silver tongue': {'rating': 4, 'type': 'active'}}
+    feas_probs = {str(n): 0.01 for n in range(1, 11)}
+    feas_probs.update({'1': 0.13, '2': 0.04, '9': 0.04, '10': 0.73})
+    diff_probs = {'trivial': 0.84, 'easy': 0.05, 'moderate': 0.01, 'hard': 0.01, 'extreme': 0.01, 'impossible': 0.08}
+    skill_probs = {'option_0': 0.93, 'none': 0.06, 'unsupported': 0.01}
+
+    def run_action(mode, answers):
+        def handler(request, payload):
+            return httpx.Response(200, json={
+                'model': 'typesafe/jev-1.14-20261014',
+                'usage': {'input_tokens': 300, 'output_tokens': 40},
+                'answers': answers,
+            })
+        service, sdk, _, generated, _ = setup_jev(
+            tmp_path / f'{mode}_{len(answers)}_{answers["substantive"]["noul"]}',
+            handler=handler, reply='{"skip":true}',
+        )
+        service.save({'confidence_mode': mode})
+        char = backend.Character.from_dict(_char(skills=skills))
+        result = run(backend._assess_action('Say hello', char, {}, sdk))
+        return result, len(generated)
+
+    trivial_answers = {
+        'substantive': {'type': 'noul', 'noul': 0.26},
+        'feasibility': {'type': 'choice', 'choice': '10', 'confidence': 0.61,
+                        'probabilities': {str(n): (0.65 if n == 10 else 0.35 / 9) for n in range(1, 11)}},
+        'difficulty': {'type': 'choice', 'choice': 'trivial', 'confidence': 0.88,
+                       'probabilities': {**diff_probs, 'trivial': 0.90, 'impossible': 0.02}},
+        'skill': {'type': 'choice', 'choice': 'none', 'confidence': 0.93,
+                  'probabilities': {'option_0': 0.04, 'none': 0.95, 'unsupported': 0.01}},
+    }
+    res_conf, gen_conf = run_action('confident', trivial_answers)
+    res_mod, gen_mod = run_action('moderate', trivial_answers)
+    res_alw, gen_alw = run_action('always', trivial_answers)
+    assert (res_conf, gen_conf) == ({}, 1)
+    assert (res_mod, gen_mod) == ({}, 0)
+    assert (res_alw, gen_alw) == ({}, 0)
+
+    substantive_answers = {
+        'substantive': {'type': 'noul', 'noul': 0.93},
+        'feasibility': {'type': 'choice', 'choice': '10', 'confidence': 0.70, 'probabilities': feas_probs},
+        'difficulty': {'type': 'choice', 'choice': 'trivial', 'confidence': 0.81, 'probabilities': diff_probs},
+        'skill': {'type': 'choice', 'choice': 'option_0', 'confidence': 0.91, 'probabilities': skill_probs},
+    }
+    _, gen_s_conf = run_action('confident', substantive_answers)
+    res_s_mod, gen_s_mod = run_action('moderate', substantive_answers)
+    res_s_alw, gen_s_alw = run_action('always', substantive_answers)
+    assert gen_s_conf == 1
+    assert gen_s_mod == 0 and res_s_mod['feasibility'] == 10 and res_s_mod['skill_used'] == 'silver tongue'
+    assert gen_s_alw == 0 and res_s_alw['feasibility'] == 10
+
+    # External event screening across modes (including 0.50 strict boundary in 'always').
+    for mode, prob, exp_gen in [
+        ('confident', 0.07, 0), ('confident', 0.15, 1),
+        ('moderate', 0.15, 0), ('moderate', 0.40, 1),
+        ('always', 0.40, 0), ('always', 0.50, 1),
+    ]:
+        service, sdk, _, generated, _ = setup_jev(
+            tmp_path / f'ext_{mode}_{prob}', {'events': prob},
+            reply='{"added":[],"removed":[],"altered":[]}',
+        )
+        service.save({'confidence_mode': mode})
+        state = rpg_state(_char(), history=['Quiet evening.'])
+        run(backend._detect_external_skill_events(backend.Character.from_dict(_char()), state, {}, sdk))
+        assert len(generated) == exp_gen
+
+    # 'always' still falls back on HTTP errors, 'unsupported', and 'outside'.
+    svc_err, sdk_err, _, gen_err, _ = setup_jev(
+        tmp_path / 'alw_err', handler=lambda *_: httpx.Response(500, text='err'),
+        reply='{"xp_awarded":5,"reason":"fb"}',
+    )
+    svc_err.save({'confidence_mode': 'always'})
+    char_err = backend.Character.from_dict(_char(action_assessment={'feasibility': 8, 'difficulty': 'easy'}))
+    run(backend._judge_xp(char_err, rpg_state(char_err.to_dict()), {}, sdk_err))
+    assert char_err.xp == 5 and len(gen_err) == 1
+
+    svc_out, sdk_out, _, gen_out, _ = setup_jev(
+        tmp_path / 'alw_out', {'amount': 'outside', 'reason': 'extraordinary'},
+        reply='{"xp_awarded":60,"reason":"fb"}',
+    )
+    svc_out.save({'confidence_mode': 'always'})
+    char_out = backend.Character.from_dict(_char(action_assessment={'feasibility': 8, 'difficulty': 'hard'}))
+    run(backend._judge_xp(char_out, rpg_state(char_out.to_dict()), {}, sdk_out))
+    assert char_out.xp == 60 and len(gen_out) == 1
+
+    svc_uns, sdk_uns, _, gen_uns, _ = setup_jev(
+        tmp_path / 'alw_uns', {'amount': '10', 'reason': 'unsupported'},
+        reply='{"xp_awarded":12,"reason":"fb"}',
+    )
+    svc_uns.save({'confidence_mode': 'always'})
+    char_uns = backend.Character.from_dict(_char(action_assessment={'feasibility': 8, 'difficulty': 'easy'}))
+    run(backend._judge_xp(char_uns, rpg_state(char_uns.to_dict()), {}, sdk_uns))
+    assert char_uns.xp == 12 and len(gen_uns) == 1
+
+
+def test_api_jev_config_validates_and_persists_confidence_mode(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.api import server
+    service = JevService(tmp_path / 'config.json')
+    monkeypatch.setattr(server.engine.llm, 'decisions', service)
+    monkeypatch.setattr(server.chat_hub, 'turn_running', lambda: False)
+    client = TestClient(server.app)
+
+    assert client.get('/api/jev/config').json()['confidence_mode'] == 'moderate'
+    saved = client.put('/api/jev/config', json={'confidence_mode': 'always'})
+    assert saved.status_code == 200
+    assert saved.json()['confidence_mode'] == 'always'
+    assert client.get('/api/jev/config').json()['confidence_mode'] == 'always'
+
+    bad = client.put('/api/jev/config', json={'confidence_mode': 'invalid'})
+    assert bad.status_code == 400
+
+
+def test_npc_record_updates_screen_state_is_deduplicated_and_passes_system_prompt(tmp_path):
+    from test_npc_system import _present_npc
+    backend = load_npc()
+    _, sdk, requests, _, _ = setup_jev(tmp_path, {'npc_0': 0.5}, reply='{"updates":[]}')
+    captured = []
+
+    async def capture_generate(prompt, model_preference='balanced', system_prompt=None):
+        captured.append({'prompt': prompt, 'model_preference': model_preference, 'system_prompt': system_prompt})
+        return '{"updates":[]}'
+
+    sdk.llm.generate = capture_generate
+    earlier_text = 'EARLIER_UNIQUE ' + ('word ' * 600) + 'EARLIER_TAIL'
+    latest_text = 'Borin steps forward. LATEST_UNIQUE ' + ('clause ' * 600) + 'LATEST_TAIL'
+    npc = _present_npc('n1', 'Borin')
+    state = npc_state({'n1': npc}, history=[earlier_text, latest_text])
+    state['last_input_text'] = 'Talk to Borin'
+    state['module_data']['wb_plot_director'] = {'secret': 'should_not_leak'}
+    bank = state['module_data']['wb_npc_system']['characters']
+
+    assert not run(backend._track_character_changes(state, bank, sdk))
+    assert len(requests) == 1
+    sent_state = requests[0]['state']
+    assert set(sent_state) == {
+        'turn', 'player_action', 'narrative_voice', 'earlier_narration',
+        'this_turn_scene', 'tracked_characters', 'tracking_rules',
+    }
+    assert 'plot_direction' not in sent_state and 'task' not in sent_state
+    assert sent_state['earlier_narration'] == earlier_text
+    assert sent_state['this_turn_scene'] == latest_text
+    assert len(captured) == 1
+    assert captured[0]['system_prompt'] == backend.NPC_RECORD_SYSTEM_PROMPT
+
 
 
 

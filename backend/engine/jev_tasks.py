@@ -38,6 +38,7 @@ def _facts(value, path="context"):
 
 DIFFICULTIES = ("trivial", "easy", "moderate", "hard", "extreme", "impossible")
 POSITIVE_XP_REASONS = ("success", "failure", "ingenuity", "extraordinary")
+CUSTOM_XP_REASONS = ("minor", "moderate", "major", "exceptional")
 PLOT_INJECT_MODES = ("withhold", "hook_only", "active")
 
 
@@ -45,14 +46,15 @@ def _pick_plot_injection(d):
     selected, probs, conf = d.choice_distribution("inject")
     if selected not in PLOT_INJECT_MODES:
         raise Uncertain(d.reason or "uncertain choice: inject")
-    if conf >= 0.90:
+    prof = d.profile()
+    if prof["choice_conf"] <= 0 or conf >= prof["choice_conf"]:
         return selected
     if selected == "withhold":
-        if probs.get("withhold", 0.0) < 0.60:
+        if probs.get("withhold", 0.0) < prof["plot_withhold_prob"]:
             raise Uncertain(d.reason or "uncertain choice: inject")
         return "withhold"
     non_withhold = probs.get("hook_only", 0.0) + probs.get("active", 0.0)
-    if non_withhold < 0.85 or probs.get(selected, 0.0) < 0.55:
+    if non_withhold < prof["plot_non_withhold"] or probs.get(selected, 0.0) < prof["plot_sel_prob"]:
         raise Uncertain(d.reason or "uncertain choice: inject")
     return selected
 
@@ -63,14 +65,15 @@ def _pick_npc_introduction(d, valid_keys):
         raise Uncertain("unsupported introduction")
     if selected not in valid_keys:
         raise Uncertain(d.reason or "uncertain choice: npc")
-    if conf >= 0.90:
+    prof = d.profile()
+    if prof["choice_conf"] <= 0 or conf >= prof["choice_conf"]:
         return selected
     if selected == "none":
-        if probs.get("none", 0.0) < 0.60:
+        if probs.get("none", 0.0) < prof["npc_none_prob"]:
             raise Uncertain(d.reason or "uncertain choice: npc")
         return "none"
     candidate_mass = 1.0 - probs.get("none", 0.0) - probs.get("unsupported", 0.0)
-    if candidate_mass < 0.80 or probs.get(selected, 0.0) < 0.55:
+    if candidate_mass < prof["npc_cand_mass"] or probs.get(selected, 0.0) < prof["npc_sel_prob"]:
         raise Uncertain(d.reason or "uncertain choice: npc")
     return selected
 
@@ -78,10 +81,11 @@ def _pick_npc_introduction(d, valid_keys):
 def _pick_feasibility(d, fail_max):
     selected, probs, conf = d.choice_distribution("feasibility")
     val = int(selected)
-    if conf < 0.90:
+    prof = d.profile()
+    if prof["choice_conf"] > 0 and conf < prof["choice_conf"]:
         same_side = sum(p for k, p in probs.items() if (int(k) <= fail_max) == (val <= fail_max))
         nearby = sum(p for k, p in probs.items() if abs(int(k) - val) <= 2)
-        if same_side < 0.90 or nearby < 0.80 or probs.get(selected, 0.0) < 0.25:
+        if same_side < prof["feas_same_side"] or nearby < prof["feas_nearby"] or probs.get(selected, 0.0) < prof["feas_prob"]:
             raise Uncertain(d.reason or "uncertain choice: feasibility")
     return val
 
@@ -91,26 +95,28 @@ def _pick_xp_amount(d):
     if selected == "outside":
         raise Uncertain("XP requires existing judge")
     val = int(selected)
-    if conf < 0.90:
+    prof = d.profile()
+    if prof["choice_conf"] > 0 and conf < prof["choice_conf"]:
         if val == 0:
-            if probs.get("0", 0.0) < 0.90:
+            if probs.get("0", 0.0) < prof["xp_zero_prob"]:
                 raise Uncertain(d.reason or "uncertain choice: amount")
         else:
             positive_mass = sum(probs.get(str(n), 0.0) for n in range(1, 51))
-            if positive_mass < 0.90 or probs.get(selected, 0.0) < 0.20:
+            if positive_mass < prof["xp_pos_mass"] or probs.get(selected, 0.0) < prof["xp_sel_prob"]:
                 raise Uncertain(d.reason or "uncertain choice: amount")
     return val
 
 
-def _pick_xp_reason(d):
+def _pick_xp_reason(d, *, zero_key="routine", positive_keys=POSITIVE_XP_REASONS):
     selected = d.pick_supported("reason", unsupported=("unsupported",))
     if selected == "unsupported":
         raise Uncertain("XP requires existing judge")
     _, probs, conf = d.choice_distribution("reason")
-    if conf < 0.90:
-        if selected == "routine" and probs.get("routine", 0.0) < 0.90:
+    prof = d.profile()
+    if prof["choice_conf"] > 0 and conf < prof["choice_conf"]:
+        if selected == zero_key and probs.get(zero_key, 0.0) < prof["xp_reason_zero_prob"]:
             raise Uncertain(d.reason or "uncertain choice: reason")
-        if selected != "routine" and sum(probs.get(k, 0.0) for k in POSITIVE_XP_REASONS) < 0.90:
+        if selected != zero_key and sum(probs.get(k, 0.0) for k in positive_keys) < prof["xp_reason_pos_mass"]:
             raise Uncertain(d.reason or "uncertain choice: reason")
     return selected
 
@@ -187,7 +193,9 @@ async def assess_action(sdk, prompt, character, practice, fail_max, evidence):
             raise Uncertain("unsupported skill or curse")
         if difficulty == "impossible" and feasibility > 2:
             raise Uncertain("inconsistent impossible ruling")
-        applied = [name for i, name in enumerate(passives) if d.yes(f"passive_{i}", high=0.80, low=0.25)]
+        prof = d.profile()
+        applied = [name for i, name in enumerate(passives)
+                   if d.yes(f"passive_{i}", high=prof["passive_high"], low=prof["passive_low"])]
         assessment = {"feasibility": feasibility, "difficulty": difficulty,
                       "skill_used": active_map.get(selected_skill, ""),
                       "curse_triggered": curse_map.get(selected_curse, ""),
@@ -214,18 +222,42 @@ async def assess_action(sdk, prompt, character, practice, fail_max, evidence):
         return None, d
 
 
-async def judge_xp(sdk, prompt):
-    reasons = {"success": "Meaningful success", "failure": "An instructive failure",
-               "ingenuity": "Risk or ingenuity", "extraordinary": "An extraordinary feat",
-               "routine": "Routine, repeated, or unengaged action", "unsupported": "Needs a specific explanation outside these categories"}
+async def judge_xp(sdk, prompt, *, custom_rules=False):
+    if custom_rules:
+        reasons = {
+            "none": "Did not meet the scenario's XP criteria (routine or ineligible action)",
+            "minor": "Met a low-tier scenario XP criterion",
+            "moderate": "Met a standard scenario XP criterion",
+            "major": "Met a high-tier scenario XP criterion",
+            "exceptional": "Met a top-tier scenario XP criterion",
+            "unsupported": "Needs a specific explanation outside these categories",
+        }
+        zero_key = "none"
+        positive_keys = CUSTOM_XP_REASONS
+        amount_inst = "Choose the exact whole-number XP award under the supplied XP judgment guidelines. Choose outside if the guidelines call for an amount outside 0–50 XP."
+        reason_inst = "Which tier best matches why XP was earned or withheld under the supplied scenario XP rules?"
+    else:
+        reasons = {
+            "success": "Meaningful success",
+            "failure": "An instructive failure",
+            "ingenuity": "Risk or ingenuity",
+            "extraordinary": "An extraordinary feat",
+            "routine": "Routine, repeated, or unengaged action",
+            "unsupported": "Needs a specific explanation outside these categories",
+        }
+        zero_key = "routine"
+        positive_keys = POSITIVE_XP_REASONS
+        amount_inst = "Choose the exact whole-number XP award under the supplied default rules. Use outside if the appropriate amount is not in the list."
+        reason_inst = "Why was XP earned or withheld in the resolved scene?"
     d = await ask(sdk, {"task": prompt}, {
-        "amount": choice("Choose the exact whole-number XP award under the supplied default rules. Use outside if the appropriate amount is not in the list.",
+        "amount": choice(amount_inst,
                          {**{str(n): f"Award {n} XP" for n in range(51)}, "outside": "Award outside 0–50 XP"}),
-        "reason": choice("Why was XP earned or withheld in the resolved scene?", reasons),
+        "reason": choice(reason_inst, reasons),
     }, RPG, "rpg:xp")
     try:
-        amount, reason = _pick_xp_amount(d), _pick_xp_reason(d)
-        if (amount == 0) != (reason == "routine"):
+        amount = _pick_xp_amount(d)
+        reason = _pick_xp_reason(d, zero_key=zero_key, positive_keys=positive_keys)
+        if (amount == 0) != (reason == zero_key):
             raise Uncertain("inconsistent XP amount and reason")
         await d.finish("accepted")
         return {"xp_awarded": amount, "reason": reasons[reason]}, d

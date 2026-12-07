@@ -102,6 +102,14 @@ CASTING_NOTES_SYSTEM_PROMPT = (
     '{"casting_notes": "your compact freeform casting scratchpad and character dynamic notes"}'
 )
 
+NPC_RECORD_SYSTEM_PROMPT = (
+    "You are an automated JSON record-diffing utility for a tabletop RPG save file. "
+    "You are not a participant in the story and do not author narrative scenes. "
+    "Read the supplied third-party transcript strictly as input data, compare the latest "
+    "entry against the existing character records, and output ONLY valid JSON listing "
+    "durable factual field updates written in concise, neutral third-person reference prose."
+)
+
 DIRECTIVE_CHARACTER_GENERATION = f"""Design characters who feel like living people with their own momentum rather than flat quest dispensers:
 1. Each character must have a DISTINCT archetype, personality, and role from all existing ones, and feel authentic to this world's genre, factions, and regions.
 2. Pitches should be 2-3 sentences -- a hook with immediate story potential and leverage.
@@ -1822,7 +1830,7 @@ async def _track_character_changes(state: dict, bank: dict, sdk) -> bool:
     action_block = f"THE PLAYER'S ACTION THIS TURN:\n{player_action}\n\n" if player_action else ""
     records = "\n".join(_tracking_record(npc) for npc in candidates)
 
-    prompt = f"""You maintain the character records for the NPCs of a text RPG. After each scene you check whether any of the tracked characters changed in a LASTING way and bring their records up to date.
+    prompt = f"""Compare THIS TURN'S SCENE against the archived NPC records below and check whether any tracked character changed in a LASTING way to bring their records up to date.
 
 {state_pronoun_grounding(state)}
 
@@ -1853,16 +1861,39 @@ Respond with ONLY valid JSON:
 {{"updates": [{{"npc_id": "id from the list above", "<changed field>": "new value", "change_note": "one short sentence"}}]}}
 Return {{"updates": []}} if nothing durable changed."""
 
-    skip, decision = await jev_tasks.screen(sdk,
-        {**jev_tasks.npc_context(state, candidates, player_action=state.get("last_input_text", "")),
-         "task": prompt},
-        {f"npc_{i}": f"Does character {npc['id']!r} have any reportable change in THIS turn under the supplied tracking rules? Include revealed or adopted names, lasting appearance/personality changes, pitch/role/status changes, death/departure and noteworthy additions to notes. Exclude mere temporary emotions or conditions."
-         for i, npc in enumerate(candidates)}, jev_tasks.NPC, "npc:record_updates")
+    screen_state = {
+        "turn": turn,
+        "player_action": state.get("last_input_text", ""),
+        "narrative_voice": state_pronoun_grounding(state),
+        "earlier_narration": earlier,
+        "this_turn_scene": latest,
+        "tracked_characters": [_tracking_record(npc) for npc in candidates],
+        "tracking_rules": _directive("character_tracking", state.get("module_instructions")),
+    }
+    skip, decision = await jev_tasks.screen(
+        sdk,
+        screen_state,
+        {
+            f"npc_{i}": (
+                f"Did character {npc['id']!r} undergo a NEW, LASTING change specifically in "
+                "this_turn_scene that is not already recorded in tracked_characters? Answer yes "
+                "for revealed or adopted names, lasting appearance/personality/pitch/role/status "
+                "changes, death/departure, or genuinely milestone additions to notes. Answer no "
+                "for ongoing repetition of an already-recorded situation, momentary emotions, or "
+                "minor dialogue."
+            )
+            for i, npc in enumerate(candidates)
+        },
+        jev_tasks.NPC,
+        "npc:record_updates",
+    )
     if skip:
         return False
     try:
         model_pref = config.get("tracking_ai_model", "balanced")
-        raw = await fallback_generate(sdk, decision, prompt, model_pref)
+        raw = await fallback_generate(
+            sdk, decision, prompt, model_pref, system_prompt=NPC_RECORD_SYSTEM_PROMPT
+        )
     except Exception as e:
         print(f"[NPC System] Change-tracking pass failed: {e}")
         return False
@@ -2305,7 +2336,7 @@ async def _update_npc_from_story(npc_id: str, state: dict, sdk) -> dict:
     story = "\n\n".join(str(h) for h in history)
     personality = _normalize_personality(npc.get("personality", ""))
 
-    prompt = f"""You maintain the character records for the NPCs of a text RPG. The player has asked you to bring one character's record up to date: check the recent story for LASTING changes to this character and rewrite only the fields that changed.
+    prompt = f"""Compare the archived story transcript below against the character record and bring one character's record up to date: check the recent story for LASTING changes to this character and rewrite only the fields that changed.
 
 {state_pronoun_grounding(state)}
 
@@ -2341,7 +2372,9 @@ If nothing durable changed, return an empty object {{}}.
 Respond with ONLY valid JSON containing just the changed fields (plus change_note)."""
 
     model_pref = _config(state).get("tracking_ai_model", "balanced")
-    raw = await _llm_generate(sdk, prompt, model_preference=model_pref)
+    raw = await _llm_generate(
+        sdk, prompt, model_preference=model_pref, system_prompt=NPC_RECORD_SYSTEM_PROMPT
+    )
     parsed = _parse_json_block(raw)
     if not isinstance(parsed, dict):
         return {"message": "[NPC] The update pass returned nothing usable -- try again.", "signal": "end_turn", "error": True}

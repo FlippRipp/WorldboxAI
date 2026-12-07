@@ -381,7 +381,8 @@ async def classify_sentence_emotion(
 
     try:
         selected, probs, _conf = decision.choice_distribution("emotion")
-        if selected not in catalog or probs.get(selected, 0.0) < MIN_EMOTION_PROB:
+        min_prob = decision.profile().get("tts_min_prob", MIN_EMOTION_PROB)
+        if selected not in catalog or probs.get(selected, 0.0) < min_prob:
             raise Uncertain(decision.reason or "low emotion probability")
         await decision.finish("accepted")
         return selected
