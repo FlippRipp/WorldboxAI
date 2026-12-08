@@ -28,6 +28,28 @@ from .worldspace import (
 )
 
 
+def _explicit_map_minutes(world_data: dict, map_id: str, record: dict) -> float | None:
+    """Explicitly authored minutes_per_leg for ``map_id`` (config, hierarchy
+    level, or instant interior), or None when relying on global travel pace."""
+    cfg = record.get("config") or {}
+    if cfg.get("instant_travel"):
+        return 0.0
+    gen_id = (record.get("generator_id") or "").strip().lower()
+    ltype = (record.get("level_type") or "").strip().lower()
+    if gen_id == "interior" or ltype in ("interior", "room", "rooms", "building", "floor", "chamber"):
+        return 0.0
+    explicit_cfg = cfg.get("minutes_per_leg")
+    if isinstance(explicit_cfg, (int, float)) and not isinstance(explicit_cfg, bool):
+        return max(0.0, float(explicit_cfg))
+    for lv in ((world_data.get("hierarchy") or {}).get("levels") or []):
+        if isinstance(lv, dict) and (lv.get("level_type") or "").strip().lower() == ltype:
+            explicit_lv = lv.get("minutes_per_leg")
+            if isinstance(explicit_lv, (int, float)) and not isinstance(explicit_lv, bool):
+                return max(0.0, float(explicit_lv))
+            break
+    return None
+
+
 def _map_leg_ee(world_data: dict) -> dict:
     """{map_id: ee-per-map-unit} — the inverse average edge length of each
     map (0.0 for instant-travel maps), so a map's average route costs 1 ee."""
@@ -63,7 +85,7 @@ def connection_ee(connection: dict) -> float:
 
 
 def _global_adjacency(world_data: dict) -> dict:
-    """{(map_id, node_id): [((map_id, node_id), ee, connection_id|None)]}.
+    """{(map_id, node_id): [((map_id, node_id), ee, connection_id|None, explicit_minutes|None)]}.
 
     Hidden connections are excluded — an itinerary must not plan through a
     way the player hasn't found.
@@ -71,13 +93,14 @@ def _global_adjacency(world_data: dict) -> dict:
     leg_ee = _map_leg_ee(world_data)
     adj: dict[tuple, list] = {}
 
-    def _add(a, b, ee, connection_id=None):
-        adj.setdefault(a, []).append((b, ee, connection_id))
+    def _add(a, b, ee, connection_id=None, explicit_minutes=None):
+        adj.setdefault(a, []).append((b, ee, connection_id, explicit_minutes))
 
     for map_id, record in maps_by_id(world_data).items():
         coords = {n.get("id"): (n.get("x", 0.0), n.get("y", 0.0))
                   for n in map_nodes(world_data, map_id)}
         factor = leg_ee.get(map_id, 1.0)
+        map_mpl = _explicit_map_minutes(world_data, map_id, record)
         for e in map_edges(world_data, map_id):
             fr, to = e.get("from"), e.get("to")
             if not fr or not to:
@@ -88,16 +111,28 @@ def _global_adjacency(world_data: dict) -> dict:
                 (x2, y2) = coords.get(to, (0.0, 0.0))
                 dist = ((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5 or 1.0
             ee = float(dist) * factor
-            _add((map_id, fr), (map_id, to), ee)
-            _add((map_id, to), (map_id, fr), ee)
+            raw_min = e.get("minutes")
+            if isinstance(raw_min, (int, float)) and not isinstance(raw_min, bool):
+                exp_min = max(0.0, float(raw_min))
+            elif map_mpl is not None:
+                exp_min = 0.0 if (factor == 0.0 or map_mpl <= 0.0) else max(1.0, ee * map_mpl)
+            else:
+                exp_min = None
+            _add((map_id, fr), (map_id, to), ee, None, exp_min)
+            _add((map_id, to), (map_id, fr), ee, None, exp_min)
         for view in connections_from(world_data, map_id):
             c = view["connection"]
             near, far = view["near"], view["far"]
             if not near.get("node_id") or not far.get("node_id"):
                 continue
+            ctravel = c.get("travel") or {}
+            c_min = ctravel.get("minutes")
+            exp_cmin = (max(0.0, float(c_min))
+                        if isinstance(c_min, (int, float)) and not isinstance(c_min, bool)
+                        else None)
             _add((map_id, near["node_id"]),
                  (far.get("map_id"), far["node_id"]),
-                 connection_ee(c), c.get("id"))
+                 connection_ee(c), c.get("id"), exp_cmin)
     return adj
 
 
@@ -107,10 +142,11 @@ def plan_itinerary(world_data: dict, start_map: str, start_node: str,
     (anywhere in the world), or None when no path exists.
 
     Returns {"segments": [...], "ee_total": float, "destination_map_id",
-    "destination_node_id"}. Segments are either
-    {"kind": "route", "map_id", "nodes": [id, ...], "leg_ee": [float, ...]}
+    "destination_node_id", "has_explicit_minutes": bool}. Segments are either
+    {"kind": "route", "map_id", "nodes": [id, ...], "leg_ee": [float, ...],
+    "leg_minutes": [float|None, ...]}
     or {"kind": "connection", "connection_id", "from": {map_id, node_id},
-    "to": {map_id, node_id}, "ee": float}.
+    "to": {map_id, node_id}, "ee": float, "minutes": float|None}.
     """
     goal_map = map_of_node(world_data, goal_node)
     if goal_map is None or not start_node:
@@ -124,7 +160,7 @@ def plan_itinerary(world_data: dict, start_map: str, start_node: str,
     if start not in adj:
         return None
     dist = {start: 0.0}
-    prev: dict[tuple, tuple] = {}  # vertex -> (prior vertex, connection_id|None, ee)
+    prev: dict[tuple, tuple] = {}  # vertex -> (prior vertex, connection_id|None, ee, explicit_min|None)
     pq = [(0.0, start)]
     visited = set()
     while pq:
@@ -134,29 +170,32 @@ def plan_itinerary(world_data: dict, start_map: str, start_node: str,
         visited.add(v)
         if v == goal:
             break
-        for nb, ee, connection_id in adj.get(v, []):
+        for nb, ee, connection_id, exp_min in adj.get(v, []):
             nd = d + ee
             if nd < dist.get(nb, float("inf")):
                 dist[nb] = nd
-                prev[nb] = (v, connection_id, ee)
+                prev[nb] = (v, connection_id, ee, exp_min)
                 heapq.heappush(pq, (nd, nb))
     if goal not in visited:
         return None
 
-    # Unwind into (vertex, connection_id, ee) steps, then compress into
+    # Unwind into (vertex, connection_id, ee, exp_min) steps, then compress into
     # route segments (runs on one map) and connection segments.
     steps = []
     v = goal
     while v != start:
-        p, connection_id, ee = prev[v]
-        steps.append((v, connection_id, ee))
+        p, connection_id, ee, exp_min = prev[v]
+        steps.append((v, connection_id, ee, exp_min))
         v = p
     steps.reverse()
 
     segments = []
     ee_total = 0.0
-    for (map_id, node_id), connection_id, ee in steps:
+    has_explicit_minutes = False
+    for (map_id, node_id), connection_id, ee, exp_min in steps:
         ee_total += ee
+        if exp_min is not None:
+            has_explicit_minutes = True
         if connection_id is not None:
             prev_vertex = _segment_end(segments, start)
             segments.append({
@@ -165,6 +204,7 @@ def plan_itinerary(world_data: dict, start_map: str, start_node: str,
                 "from": {"map_id": prev_vertex[0], "node_id": prev_vertex[1]},
                 "to": {"map_id": map_id, "node_id": node_id},
                 "ee": ee,
+                "minutes": exp_min,
             })
         else:
             last = segments[-1] if segments else None
@@ -172,13 +212,16 @@ def plan_itinerary(world_data: dict, start_map: str, start_node: str,
                 prev_vertex = _segment_end(segments, start)
                 segments.append({"kind": "route", "map_id": map_id,
                                  "nodes": [prev_vertex[1], node_id],
-                                 "leg_ee": [ee]})
+                                 "leg_ee": [ee],
+                                 "leg_minutes": [exp_min]})
             else:
                 last["nodes"].append(node_id)
                 last["leg_ee"].append(ee)
+                last["leg_minutes"].append(exp_min)
     return {
         "segments": segments,
         "ee_total": ee_total,
+        "has_explicit_minutes": has_explicit_minutes,
         "destination_map_id": goal_map,
         "destination_node_id": goal_node,
     }
@@ -243,7 +286,75 @@ def advance_position(itinerary: dict, ee_done: float) -> dict:
             return result
 
     result["arrived"] = True
-    result["position"] = _position_dict(position, None)
+    result["position"] = _position_dict(
+        position,
+        {"map_id": itinerary.get("destination_map_id"),
+         "node_id": itinerary.get("destination_node_id")},
+    )
+    result["waypoints"] = waypoints
+    return result
+
+
+def advance_position_by_minutes(itinerary: dict, minutes_done: float,
+                                fallback_minutes_per_leg: float = 60.0) -> dict:
+    """Walk ``itinerary`` using per-leg explicit minutes (falling back to
+    ``ee * fallback_minutes_per_leg`` when a leg omits explicit minutes)."""
+    segments = itinerary.get("segments") or []
+    remaining = max(0.0, float(minutes_done))
+    waypoints = []
+    position = None
+    result = {"arrived": False}
+    mpl = max(0.0, float(fallback_minutes_per_leg or 0.0))
+
+    for segment in segments:
+        if segment["kind"] == "connection":
+            seg_min = segment.get("minutes")
+            if seg_min is None:
+                seg_min = float(segment.get("ee", 0.0)) * mpl
+            else:
+                seg_min = max(0.0, float(seg_min))
+            if remaining >= seg_min:
+                remaining -= seg_min
+                position = (segment["to"]["map_id"], segment["to"]["node_id"])
+                waypoints.append(position)
+                continue
+            result["transit"] = {
+                "connection_id": segment["connection_id"],
+                "fraction": (remaining / seg_min) if seg_min else 1.0,
+            }
+            result["position"] = _position_dict(position, segment["from"])
+            result["waypoints"] = waypoints
+            return result
+        nodes = segment["nodes"]
+        leg_ee = segment["leg_ee"]
+        leg_minutes = segment.get("leg_minutes") or [None] * len(leg_ee)
+        for i, ee in enumerate(leg_ee):
+            lmin = leg_minutes[i] if i < len(leg_minutes) else None
+            if lmin is None:
+                lmin = float(ee) * mpl
+            else:
+                lmin = max(0.0, float(lmin))
+            if remaining >= lmin:
+                remaining -= lmin
+                position = (segment["map_id"], nodes[i + 1])
+                waypoints.append(position)
+                continue
+            result["leg"] = {
+                "map_id": segment["map_id"],
+                "from": nodes[i], "to": nodes[i + 1],
+                "fraction": (remaining / lmin) if lmin else 1.0,
+            }
+            result["position"] = _position_dict(position, {
+                "map_id": segment["map_id"], "node_id": nodes[i]})
+            result["waypoints"] = waypoints
+            return result
+
+    result["arrived"] = True
+    result["position"] = _position_dict(
+        position,
+        {"map_id": itinerary.get("destination_map_id"),
+         "node_id": itinerary.get("destination_node_id")},
+    )
     result["waypoints"] = waypoints
     return result
 
@@ -281,6 +392,6 @@ def describe_itinerary(world_data: dict, itinerary: dict) -> list[str]:
             named = [n for n in named if n]
             line = f"Cross {m.get('label', 'the map')} to {end}"
             if named:
-                line += f" (via {', '.join(named[:4])})"
+                line += f" (via {', '.join(named)})"
             lines.append(line)
     return lines

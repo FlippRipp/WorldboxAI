@@ -216,17 +216,25 @@ def clean_backfill():
 
 
 def test_arrival_at_undetailed_node_waits_and_syncs(builder, tmpdir, monkeypatch):
+    """Non-blocking pre-turn: gathering context queues undetailed current node
+    without stalling Storyteller, and background worker syncs it to live
+    session, save World/world_data.json, and RAG without touching data/worlds/."""
     wid = _mixed_world(builder)
     _fake_enrichment(monkeypatch)
     sm, engine, state = _play_session(builder, tmpdir, wid)
     state["player_location_node_id"] = "n2"  # minor node: no name/description
     wbg._services["settings"].values["world.backfill_per_turn"] = 0  # no trickle noise
 
-    result = asyncio.run(wbg.on_gather_context(state, None))
+    async def main():
+        result = await wbg.on_gather_context(state, None)
+        assert wbg._backfill["task"] is not None
+        await wbg._backfill["task"]
+        return result
 
-    # The turn waited for the node's detail and narrates from it.
-    assert "Name n2" in result["context_string"]
-    assert "Flavor text for n2" in result["context_string"]
+    result = asyncio.run(main())
+
+    # Gathering context itself stayed non-blocking (provisional prompt until task completes).
+    assert "unexplored" in result["context_string"]
     # Synced into the live session world_data and the save's world_data.json.
     node = next(n for n in sm.state["world_data"]["maps"]["root"]["nodes"] if n["id"] == "n2")
     assert node["name"] == "Name n2"
@@ -234,9 +242,12 @@ def test_arrival_at_undetailed_node_waits_and_syncs(builder, tmpdir, monkeypatch
         on_disk = json.load(f)
     disk_node = next(n for n in on_disk["maps"]["root"]["nodes"] if n["id"] == "n2")
     assert disk_node["description"] == "Flavor text for n2"
-    # And embedded into the RAG world index.
+    # Embedded into the save's RAG world index.
     assert any(e["source_id"] == "n2" and "Name n2" in e["text"]
                for e in engine.memory.entries)
+    # Global world template under data/worlds/ stayed unmodified (save-only rule).
+    template_nodes = builder.load_world(wid)["steps"]["map_generation"]["data"]["nodes"]
+    assert next(n for n in template_nodes if n["id"] == "n2")["name"] == ""
 
 
 def test_idle_trickle_details_pending_nodes(builder, tmpdir, monkeypatch):
@@ -422,9 +433,9 @@ def test_location_context_storyteller_notes_channel():
     assert "contraband cache" not in block
 
 
-def test_world_entries_carry_storyteller_notes():
-    """The incremental RAG entry builders append the details channel in the
-    same format the core index builder uses (lockstep)."""
+def test_world_entries_exclude_storyteller_notes():
+    """Public RAG world-index entries keep surface descriptions and exclude
+    private additional_details / Secret storyteller notes."""
     from wbruntime.sync import node_world_entry
     from wbworldgen.worldgen.expansion.sites import site_world_entries
 
@@ -434,8 +445,9 @@ def test_world_entries_carry_storyteller_notes():
             "description": "Grey walls.",
             "additional_details": "Secret: a tunnel below."}
     entry = node_world_entry(wd, node)
-    assert entry["text"] == ("Location: Keep (castle). Grey walls. "
-                             "Storyteller notes: Secret: a tunnel below.")
+    assert entry["text"] == "Location: Keep (castle). Grey walls."
+    assert "Storyteller notes:" not in entry["text"]
+    assert "Secret:" not in entry["text"]
 
     site = {"name": "Keep", "layout_summary": "One court.",
             "sub_locations": [{"id": "x:s1", "name": "Court", "type": "court",
@@ -443,4 +455,5 @@ def test_world_entries_carry_storyteller_notes():
                                "additional_details": "Secret: below."}]}
     sub_entry = next(e for e in site_world_entries("x", site)
                      if e["source_type"] == "site_node")
-    assert sub_entry["text"].endswith("Storyteller notes: Secret: below.")
+    assert sub_entry["text"] == "Place in Keep: Court (court). Open sky."
+    assert "Storyteller notes:" not in sub_entry["text"]

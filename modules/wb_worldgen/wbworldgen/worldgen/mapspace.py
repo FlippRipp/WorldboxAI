@@ -85,6 +85,24 @@ def map_of_node(wd: dict, node_id: str) -> str | None:
     return None
 
 
+def conn_endpoints(conn: dict) -> tuple[tuple[str, str], tuple[str, str]]:
+    """Extract normalized ``((from_map, from_node), (to_map, to_node))`` from
+    a v2 nested ConnectionRecord or a flat legacy connection dict."""
+    if not isinstance(conn, dict):
+        return (("", ""), ("", ""))
+    src = conn.get("from") if isinstance(conn.get("from"), dict) else {}
+    dst = conn.get("to") if isinstance(conn.get("to"), dict) else {}
+    a = (
+        str(src.get("map_id") or conn.get("from_map") or ""),
+        str(src.get("node_id") or conn.get("from_node") or ""),
+    )
+    b = (
+        str(dst.get("map_id") or conn.get("to_map") or ""),
+        str(dst.get("node_id") or conn.get("to_node") or ""),
+    )
+    return a, b
+
+
 def connections(wd: dict) -> list[dict]:
     return wd.get("connections") or []
 

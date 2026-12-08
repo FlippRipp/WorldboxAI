@@ -53,13 +53,13 @@ def _custom_transition_targets(world_data: dict, state: dict) -> list[str]:
     # offering it here would pre-leak the secret to the reader's options.
     for view in connections_from(world_data, current_map):
         _add(view["far"].get("node_id"), "beyond a known way")
-    # Visited named places anywhere (teleport targets), nearest-listed last.
+    # Visited named places anywhere (teleport targets).
     for nid in revealed:
         node = by_id.get(nid)
-        if node is not None and node.get("name") and len(options) < 15:
+        if node is not None and node.get("name"):
             far_map = get_map(world_data, map_of_node(world_data, nid) or "") or {}
             _add(nid, f"visited, on {far_map.get('label', 'this world')}")
-    return options[:15]
+    return options
 
 
 def _passage_options(world_data: dict, state: dict) -> list[str]:
@@ -90,8 +90,6 @@ def _passage_options(world_data: dict, state: dict) -> list[str]:
         if view["near"].get("node_id") != current_node and near_node.get("name"):
             via = f", via {near_node['name']}"
         options.append(f"{c.get('id')} ({kind}: {name} -> {target}{via})")
-        if len(options) >= 12:
-            break
     return options
 
 
@@ -105,21 +103,39 @@ def build_location_mutation_schema(world_data: dict, state: dict = None) -> dict
         nodes = all_map_nodes(world_data)
     regions = world_data.get("regions", {}).get("regions", [])
     location_options = []
+    seen_loc_ids = set()
     for n in nodes:
-        if n.get("name"):
+        if n.get("name") and n.get("id"):
+            seen_loc_ids.add(n["id"])
             location_options.append(f"{n['id']} ({n.get('name', '')})")
     # Lazy worlds leave minor waypoints unnamed until visited; offer the
     # revealed ones — and the fringe right beside them — as explicit
     # "unexplored" destinations so the player can still head toward them
     # (they get detailed on approach).
-    if state and len(location_options) < 30:
+    if state:
         revealed = set(state.get("revealed_node_ids", []))
+        wg = (state.get("module_data") or {}).get("wb_worldgen") or {}
+        raw_rumors = wg.get("rumored_node_ids") or {}
+        rumored_ids = set(raw_rumors.keys()) if isinstance(raw_rumors, dict) else set(raw_rumors)
         reachable = revealed | fringe_node_ids(world_data, revealed)
         for n in nodes:
-            if len(location_options) >= 30:
-                break
-            if not n.get("name") and n.get("id") in reachable:
+            if not n.get("name") and n.get("id") in reachable and n.get("id") not in seen_loc_ids:
+                seen_loc_ids.add(n["id"])
                 location_options.append(f"{n['id']} (unexplored {n.get('type', 'waypoint')})")
+        # Known/revealed/rumored named destinations on OTHER maps so cross-map
+        # journeys ("head to the school") can route directly in one move.
+        from .worldspace import maps_by_id
+        for mid, rec in maps_by_id(world_data).items():
+            if mid == current_map:
+                continue
+            mlabel = rec.get("label") or mid
+            for n in rec.get("nodes") or []:
+                nid = n.get("id")
+                if not nid or nid in seen_loc_ids or not n.get("name"):
+                    continue
+                if nid in revealed or nid in rumored_ids:
+                    seen_loc_ids.add(nid)
+                    location_options.append(f"{nid} ({n['name']} — on {mlabel})")
     if not location_options:
         location_options = ["any"]
     schema = {
@@ -127,8 +143,8 @@ def build_location_mutation_schema(world_data: dict, state: dict = None) -> dict
         "player_location_node_id": {
             "type": "select",
             "label": "Destination node ID",
-            "options": location_options[:30],
-            "description": "The node_id of a destination on the CURRENT map the player moved to or set out toward. Distant destinations are fine — the journey plays out over in-world time. For a way that leads to another map, use player_passage instead. Set only if player_location_changed is true."
+            "options": location_options,
+            "description": "The node_id of a destination the player moved to or set out toward (on the current map or a known destination on another map). Distant destinations are fine — the journey plays out over in-world time. For an explicit passage listed in player_passage, you may use player_passage instead. Set only if player_location_changed is true."
         },
         "travel_interrupted": {
             "type": "boolean",
@@ -142,6 +158,15 @@ def build_location_mutation_schema(world_data: dict, state: dict = None) -> dict
                 "spent actually MOVING the player toward their destination this turn "
                 "(riding, walking, driving). Time spent at a stop — talking, resting, "
                 "fighting — does not count. 0 when no journey progressed."
+            ),
+        },
+        "newly_rumored_locations": {
+            "type": "string",
+            "label": "New places heard of in rumor/dialogue (optional, comma-separated)",
+            "description": (
+                "If narration or dialogue introduced a named destination the player has NOT "
+                "visited yet (heard rumors, saw a signpost, received directions), list those "
+                "place names separated by commas. Leave empty otherwise."
             ),
         },
     }
@@ -158,12 +183,20 @@ def build_location_mutation_schema(world_data: dict, state: dict = None) -> dict
                 "if the journey is still underway when the scene ends."
             ),
         }
+        schema["travel_cancelled"] = {
+            "type": "boolean",
+            "label": "Did the player abandon, abort, or call off the ongoing journey?",
+            "description": (
+                "True only when the player stopped traveling toward their journey "
+                "destination altogether without starting a new destination."
+            ),
+        }
     region_names = [r.get("name", "") for r in regions if r.get("name")]
     if region_names:
         schema["player_location_region"] = {
             "type": "select",
             "label": "New region name",
-            "options": region_names[:20],
+            "options": region_names,
             "description": "The region the player moved into. Set only if player_location_changed is true."
         }
 
@@ -245,7 +278,7 @@ def build_location_mutation_schema(world_data: dict, state: dict = None) -> dict
         if hidden_here:
             by_id_h = node_index(world_data)
             opts = []
-            for v in hidden_here[:6]:
+            for v in hidden_here:
                 c = v["connection"]
                 far_map_h = get_map(world_data, v["far"].get("map_id", "")) or {}
                 far_node_h = by_id_h.get(v["far"].get("node_id")) or {}
@@ -317,7 +350,7 @@ def build_location_mutation_schema(world_data: dict, state: dict = None) -> dict
         if site and site.get("sub_locations"):
             sub_options = [
                 f"{sub['id']} ({sub.get('name', '')})"
-                for sub in site["sub_locations"][:16] if sub.get("id")
+                for sub in site["sub_locations"] if sub.get("id")
             ]
             sub_options.append("leave_site (step back out to the location as a whole)")
             schema["player_sub_location"] = {

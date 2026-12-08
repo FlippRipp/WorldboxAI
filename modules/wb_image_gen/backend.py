@@ -1961,7 +1961,8 @@ async def _write_image_prompt(cfg: dict, narration: str, history: str, sdk,
                               characters: dict | None = None,
                               moment_hint: str = "",
                               character_notes: str = "",
-                              insist: bool = False) -> str:
+                              insist: bool = False,
+                              scene_setting: str = "") -> str:
     style = _prompt_style(cfg)
     if style == "tags":
         template = cfg.get("prompt_template_tags") or DEFAULT_PROMPT_TEMPLATE_TAGS
@@ -1993,6 +1994,8 @@ async def _write_image_prompt(cfg: dict, narration: str, history: str, sdk,
                    "verbatim, ONLY the ones that fit the scene being depicted, "
                    "and leave the rest out: " + ", ".join(llm_triggers))
     prompt += _character_block(cfg, characters, subject_mode)
+    if scene_setting:
+        prompt += "\n\n" + scene_setting
     if character_notes:
         prompt += "\n\n" + character_notes
     if moment_hint:
@@ -4789,7 +4792,8 @@ async def _tag_backfill_pipeline(save_id: str, worklist: list[dict],
 
 def _spawn_generation(*, save_id: str, turn: int, narration: str, history: str,
                       sdk, trigger: str = "auto", prompt_override: str | None = None,
-                      characters: dict | None = None) -> str | None:
+                      characters: dict | None = None,
+                      scene_setting: str = "") -> str | None:
     """Create a pending record and fire the pipeline task. Returns the record id,
     or None when a generation is already running (caller decides what that means)."""
     lock = _get_gen_lock()
@@ -4827,7 +4831,8 @@ def _spawn_generation(*, save_id: str, turn: int, narration: str, history: str,
     async def _run():
         await _append_record(record)
         await _generation_pipeline(record_id, cfg, narration, history,
-                                   _hook_sdk(sdk), prompt_override, characters)
+                                   _hook_sdk(sdk), prompt_override, characters,
+                                   scene_setting=scene_setting)
 
     task = asyncio.get_running_loop().create_task(_run())
     _tasks.add(task)
@@ -4920,7 +4925,8 @@ async def _generate_local_batched(cells: list[dict], cfg: dict, retries,
 
 async def _generation_pipeline(record_id: str, cfg: dict, narration: str,
                                history: str, sdk, prompt_override: str | None,
-                               characters: dict | None = None) -> None:
+                               characters: dict | None = None,
+                               scene_setting: str = "") -> None:
     started = time.monotonic()
     lock = _get_gen_lock()
     retries = cfg.get("step_retries", STEP_RETRIES_DEFAULT)
@@ -4990,7 +4996,7 @@ async def _generation_pipeline(record_id: str, cfg: dict, narration: str,
                         return await _write_image_prompt(
                             slot_cfgs[slot], narration, history, sdk, characters,
                             moment_hint=hint, character_notes=character_notes,
-                            insist=attempts["n"] > 1)
+                            insist=attempts["n"] > 1, scene_setting=scene_setting)
                     return call
 
                 prompt_results = await asyncio.gather(
@@ -5110,6 +5116,14 @@ async def on_gather_context(state: dict, sdk) -> dict:
     return {}
 
 
+def _scene_setting_block(state: dict) -> str:
+    try:
+        from backend.engine import world_shared as _world_shared
+        return _world_shared.format_scene_setting_for_image(state)
+    except Exception:
+        return ""
+
+
 async def on_librarian(state: dict, sdk) -> dict | None:
     cfg = _load_config()
     if not cfg.get("enabled") or _missing_setup(cfg):
@@ -5134,6 +5148,7 @@ async def on_librarian(state: dict, sdk) -> dict | None:
             history="\n".join(str(h) for h in history[-6:-1]),
             sdk=sdk,
             characters=characters,
+            scene_setting=_scene_setting_block(state),
         )
         if record_id:
             print(f"[Image Gen] Turn {state.get('turn')}: auto illustration started ({record_id}).")
@@ -5177,6 +5192,7 @@ async def on_command_image(args: list[str], state: dict, sdk) -> dict:
         sdk=sdk,
         trigger="manual",
         characters=characters,
+        scene_setting=_scene_setting_block(state),
     )
     if record_id is None:
         return {"message": "[Image Gen] An image is already being generated — give it a moment.",

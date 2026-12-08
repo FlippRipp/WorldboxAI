@@ -40,6 +40,20 @@ export default function ChatInput({ commands = [], onSend, onContinue, onStop, o
     if (restoredInput?.text) setInputValue(restoredInput.text);
   }, [restoredInput]);
 
+  // Allow map overlays and widgets to populate a travel/action draft safely.
+  useEffect(() => {
+    const onComposeAction = (e) => {
+      const text = e?.detail?.text;
+      if (typeof text === 'string' && text.trim()) {
+        setInputValue(text);
+        setDismissed(true);
+        taRef.current?.focus();
+      }
+    };
+    window.addEventListener('wb:compose-action', onComposeAction);
+    return () => window.removeEventListener('wb:compose-action', onComposeAction);
+  }, []);
+
   // Keep the draft mirror current; sending clears the value, which removes it.
   useEffect(() => {
     if (inputValue) storage.setItem(DRAFT_KEY, inputValue);

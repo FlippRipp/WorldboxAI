@@ -1,7 +1,10 @@
 """Turn-time context blocks: the per-turn <current_location> string and the
 richer opening-scene world block. world_format 2: the block leads with the
-hierarchy breadcrumb and always carries an <exits> list of visible
-connections, so the storyteller can surface the ways in and out naturally."""
+hierarchy breadcrumb and carries <nearby_locations>, <exits>, and 3-tier
+<known_locations> so the storyteller always narrates grounded geography with
+zero blocking pre-turn LLM calls."""
+
+import re
 
 from . import backfill as _backfill_rt
 from . import expansion as _expansion
@@ -12,12 +15,24 @@ from .worldspace import (
     breadcrumb,
     connections_from,
     ensure_v2,
+    fringe_node_ids,
     get_map,
     get_site_position,
     get_travel,
+    load_world_shared as _world_shared,
     node_index,
+    node_missing_essentials,
     player_map_id,
 )
+
+
+def _fallback_pace(host) -> float:
+    try:
+        if host is not None and host._services is not None and host._services.get("settings") is not None:
+            return float(host._services["settings"].get("world.travel_minutes_per_edge"))
+    except Exception:
+        pass
+    return 60.0
 
 # Appended once to the opening-scene world block: how the storyteller works
 # the hierarchical map system.
@@ -87,7 +102,7 @@ def build_travel_context(host, travel: dict, state: dict, world_data: dict) -> s
             f"({connection.get('kind', 'passage')}), about "
             f"{int(round(100 * transit.get('fraction', 0.0)))}% across.")
         if connection.get("description"):
-            parts.append(f"The way: {connection['description'][:300]}")
+            parts.append(f"The way: {connection['description']}")
     elif leg:
         from_node = by_id.get(leg.get("from")) or {}
         to_node = by_id.get(leg.get("to")) or {}
@@ -98,7 +113,7 @@ def build_travel_context(host, travel: dict, state: dict, world_data: dict) -> s
                      f"about {pct}% of the way along this stretch.")
         to_desc = to_node.get("description") or to_node.get("label_description")
         if to_desc:
-            parts.append(f"Ahead lies {to_name} ({to_node.get('type', 'location')}) — {to_desc[:300]}")
+            parts.append(f"Ahead lies {to_name} ({to_node.get('type', 'location')}) — {to_desc}")
 
     remaining_legs = _routing.describe_itinerary(world_data, travel.get("itinerary") or {})
     if remaining_legs:
@@ -112,8 +127,8 @@ def build_travel_context(host, travel: dict, state: dict, world_data: dict) -> s
         current_region = next((r for r in regions if r.get("name") == region_name), None)
         parts.append(f"Region: {region_name}")
         if current_region:
-            parts.append(f"Terrain: {current_region.get('terrain', 'N/A')[:400]}")
-            parts.append(f"Climate: {current_region.get('climate', 'N/A')[:200]}")
+            parts.append(f"Terrain: {current_region.get('terrain', 'N/A')}")
+            parts.append(f"Climate: {current_region.get('climate', 'N/A')}")
     parts.append(
         f"Narrate the journey at whatever pace feels natural — a passing line, a "
         f"scene on the road, or the entire remaining trip including the arrival at "
@@ -124,17 +139,19 @@ def build_travel_context(host, travel: dict, state: dict, world_data: dict) -> s
     return "\n".join(parts)
 
 
-def _exits_block(world_data: dict, state: dict) -> list[str]:
-    """<exits> lines: every visible connection reachable from this map,
+def _exits_block(world_data: dict, state: dict, host=None) -> list[str]:
+    """<exits> lines: every connection reachable from this map,
     at-the-player ones first."""
+    ws = _world_shared()
     current_map = player_map_id(state)
     current_node = state.get("player_location_node_id")
     by_id = node_index(world_data)
+    pace = _fallback_pace(host)
     views = connections_from(world_data, current_map, include_hidden=True)
     views.sort(key=lambda v: (v["connection"].get("hidden", False),
                               v["near"].get("node_id") != current_node))
     lines = ["<exits>"]
-    for view in views[:12]:
+    for view in views:
         c = view["connection"]
         far = view["far"]
         far_map = get_map(world_data, far.get("map_id", "")) or {}
@@ -146,13 +163,17 @@ def _exits_block(world_data: dict, state: dict) -> list[str]:
         if far_node.get("name"):
             target = f"{target}: {far_node['name']}"
         travel_spec = c.get("travel") or {}
-        if travel_spec.get("mode") == "journey":
-            how = f"a journey of about {travel_spec.get('turns', 1)} turn(s)"
+        mins = ws.connection_minutes(c, fallback_minutes=pace)
+        if travel_spec.get("mode") == "journey" or mins > 0:
+            if mins > 0:
+                how = f"a journey (~{int(round(mins))} min)"
+            else:
+                how = f"a journey of about {travel_spec.get('turns', 1)} turn(s)"
         else:
             how = "instant"
         line = f"- [{c.get('id')}] {kind} \"{name}\" -> {target}. Passage is {how}."
         if c.get("description"):
-            line += f" {c['description'][:150]}"
+            line += f" {c['description']}"
         if c.get("requirements"):
             line += f" Requires: {c['requirements']}"
         if view["near"].get("node_id") != current_node:
@@ -167,13 +188,72 @@ def _exits_block(world_data: dict, state: dict) -> list[str]:
     return lines
 
 
+def _nearby_locations_block(world_data: dict, state: dict, current_map_id: str,
+                            node_id: str, current_node: dict | None,
+                            host=None) -> tuple[list[str], set[str]]:
+    """Immediate same-map neighbors with compass direction and scale-aware time."""
+    if not node_id:
+        return ([], set())
+    ws = _world_shared()
+    nbs = ws.neighbors_of(world_data, current_map_id, node_id,
+                          fallback_minutes=_fallback_pace(host))
+    if not nbs:
+        return ([], set())
+    revealed = set(state.get("revealed_node_ids") or [])
+    cur_compound = (current_node or {}).get("compound") or (current_node or {}).get("part_of") or ""
+    lines = ["<nearby_locations>"]
+    seen_ids: set[str] = set()
+    for nb in nbs:
+        seen_ids.add(nb["id"])
+        name = nb["name"] or f"unexplored {nb['type']}"
+        k = nb["kind"] or nb["type"]
+        time_txt = "instant" if nb["est_minutes"] <= 0 else f"~{int(round(nb['est_minutes']))} min"
+        compound_txt = ", same compound" if cur_compound and nb.get("compound") == cur_compound else ""
+        line = f"- {name} ({k}, {nb['direction']}, {time_txt}{compound_txt})"
+        if nb["id"] in revealed:
+            desc = nb.get("label_description") or nb.get("description") or ""
+            if desc:
+                line += f" — {desc}"
+        lines.append(line)
+    lines.append("</nearby_locations>")
+    return (lines, seen_ids)
+
+
+def _known_locations_block(world_data: dict, state: dict,
+                           exclude_ids: set[str]) -> list[str]:
+    """3-tier non-adjacent world knowledge summary without leaking Storyteller secrets."""
+    ws = _world_shared()
+    visited, known, rumored = ws.knowledge_sets(state)
+    allowed = (visited | known | set(rumored.keys())) - exclude_ids
+    if not allowed:
+        return []
+    places = ws.all_named_nodes(world_data, allowed_ids=allowed)
+    if not places:
+        return []
+    lines = ["<known_locations>"]
+    for p in places:
+        nid = p["node_id"]
+        if nid in visited:
+            tier = "visited"
+        elif nid in rumored:
+            tier = "rumored"
+        else:
+            tier = "known"
+        k = p["kind"] or p["type"]
+        reg = f", {p['region']}" if p["region"] else ""
+        desc = p.get("label_description") or p.get("description") or ""
+        rumor_note = f" (rumor: {rumored[nid]})" if tier == "rumored" and rumored.get(nid) else ""
+        desc_txt = f" — {desc}" if desc else ""
+        lines.append(f"- [{tier}] {p['name']} ({k}, on {p['map_label']}{reg}){rumor_note}{desc_txt}")
+    lines.append("</known_locations>")
+    return lines
+
+
 def build_location_context(host, state: dict, world_data: dict,
                            include_storyteller_notes: bool = True) -> str:
     """The per-turn <current_location> block. ``include_storyteller_notes``
-    gates the <storyteller_notes> sub-block (the additional_details channel —
-    see docs/design/node_info_layering_plan.md): on for the storyteller and
-    the opening scene, off for the reader/extractor call, which only needs
-    the player-knowable world."""
+    gates the <storyteller_notes> sub-block (the additional_details channel):
+    on for the storyteller and the opening scene, off for the reader/extractor."""
     travel = get_travel(state)
     if travel:
         travel_context = build_travel_context(host, travel, state, world_data)
@@ -204,7 +284,7 @@ def build_location_context(host, state: dict, world_data: dict,
         parts.append(f"Scope: {crumbs}")
     if current_map is not None:
         if current_map.get("description"):
-            parts.append(f"Map: {current_map.get('label', '')} — {current_map['description'][:300]}")
+            parts.append(f"Map: {current_map.get('label', '')} — {current_map['description']}")
         map_rules = current_map.get("rules") or []
         if map_rules:
             parts.append("<map_rules>")
@@ -216,10 +296,12 @@ def build_location_context(host, state: dict, world_data: dict,
         node_name = current_node.get("name", "")
         node_type = current_node.get("type", "location")
         node_desc = current_node.get("description", "") or current_node.get("label_description", "")
+        part_of = current_node.get("part_of") or current_node.get("compound") or ""
+        part_txt = f", part of {part_of}" if part_of else ""
         if node_name and node_desc:
-            parts.append(f"Location: {node_name} ({node_type}) — {node_desc[:600]}")
+            parts.append(f"Location: {node_name} ({node_type}{part_txt}) — {node_desc}")
         elif node_name:
-            parts.append(f"Location: {node_name} ({node_type})")
+            parts.append(f"Location: {node_name} ({node_type}{part_txt})")
         else:
             # Not yet generated (lazy world detail) — give the storyteller an
             # honest basis to improvise from the region/terrain context below.
@@ -242,7 +324,7 @@ def build_location_context(host, state: dict, world_data: dict,
             if current_sub:
                 parts.append(
                     f"The player is currently at: {current_sub.get('name', '')} "
-                    f"({current_sub.get('type', 'place')}) — {current_sub.get('description', '')[:300]}")
+                    f"({current_sub.get('type', 'place')}) — {current_sub.get('description', '')}")
                 adjacent_ids = set(current_sub.get("adjacent", []))
                 adjacent_names = [s.get("name", "") for s in subs
                                   if s.get("id") in adjacent_ids and s.get("name")]
@@ -252,10 +334,10 @@ def build_location_context(host, state: dict, world_data: dict,
                 parts.append(f"Layout: {site['layout_summary']}")
             if subs:
                 parts.append("Places within this location:")
-                for sub in subs[:12]:
+                for sub in subs:
                     line = f"  - {sub.get('name', '')} ({sub.get('type', 'place')})"
                     if sub.get("description"):
-                        line += f": {sub['description'][:200]}"
+                        line += f": {sub['description']}"
                     parts.append(line)
             parts.append("</location_interior>")
             if site.get("additional_details"):
@@ -275,53 +357,125 @@ def build_location_context(host, state: dict, world_data: dict,
         for note in storyteller_notes:
             parts.append(f"- {note}")
         parts.append("</storyteller_notes>")
-    parts.extend(_exits_block(world_data, state))
+
+    nearby_lines, neighbor_ids = _nearby_locations_block(
+        world_data, state, current_map_id, node_id or "", current_node, host=host)
+    parts.extend(nearby_lines)
+    parts.extend(_exits_block(world_data, state, host=host))
+    exclude = set(neighbor_ids)
+    if node_id:
+        exclude.add(node_id)
+    parts.extend(_known_locations_block(world_data, state, exclude))
+
     if current_region:
         parts.append(f"Region: {current_region.get('name', '')}")
-        parts.append(f"Terrain: {current_region.get('terrain', 'N/A')[:400]}")
-        parts.append(f"Climate: {current_region.get('climate', 'N/A')[:200]}")
+        parts.append(f"Terrain: {current_region.get('terrain', 'N/A')}")
+        parts.append(f"Climate: {current_region.get('climate', 'N/A')}")
         landmarks = current_region.get("landmarks", [])
         if landmarks:
-            parts.append(f"Nearby Landmarks: {', '.join(landmarks[:5])}")
+            parts.append(f"Nearby Landmarks: {', '.join(landmarks)}")
         factions = current_region.get("factions", [])
         if factions:
-            parts.append(f"Local Factions: {', '.join(factions[:5])}")
+            parts.append(f"Local Factions: {', '.join(factions)}")
     if not current_region and region_name:
         parts.append(f"Region: {region_name}")
     parts.append("</current_location>")
     return "\n".join(parts)
 
 
+def _build_route_hint(host, state: dict, world_data: dict) -> str:
+    """Deterministic zero-LLM destination hint when the player's input names a
+    known/fringe destination, giving the Storyteller exact hops & ETA."""
+    if get_travel(state):
+        return ""
+    raw_input = (state.get("input_text") or "").strip()
+    current_node = state.get("player_location_node_id")
+    if not raw_input or not current_node:
+        return ""
+    ws = _world_shared()
+    visited, known, rumored = ws.knowledge_sets(state)
+    revealed = set(state.get("revealed_node_ids") or [])
+    candidate_ids = visited | known | set(rumored.keys()) | fringe_node_ids(world_data, revealed)
+    if not candidate_ids:
+        return ""
+    text_lower = raw_input.lower()
+    candidates = [
+        (n, (n.get("name") or "").strip())
+        for n in all_map_nodes(world_data)
+        if n.get("id") in candidate_ids and n.get("id") != current_node and n.get("name")
+    ]
+    candidates.sort(key=lambda item: -len(item[1]))
+    matched_node = None
+    for n, name in candidates:
+        if len(name) < 3:
+            continue
+        if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", text_lower):
+            matched_node = n
+            break
+    if matched_node is None:
+        return ""
+    pace = _fallback_pace(host)
+    current_map_id = player_map_id(state)
+    path = ws.shortest_path(
+        world_data, current_map_id, current_node, matched_node["id"],
+        fallback_minutes=pace)
+    if not path:
+        return ""
+    legs = _routing.describe_itinerary(world_data, path)
+    dest_map = get_map(world_data, path.get("destination_map_id", "")) or {}
+    mins = int(round(path.get("total_minutes") or 0))
+    eta_txt = "instant" if mins <= 0 else f"~{mins} min"
+    lines = [
+        "<route_hint>",
+        f"Referenced destination: {matched_node.get('name')} "
+        f"(on {dest_map.get('label', path.get('destination_map_id', ''))}, {eta_txt})",
+    ]
+    if legs:
+        lines.append("Route: " + "; then ".join(legs))
+    lines.append("</route_hint>")
+    return "\n".join(lines)
+
+
 async def on_gather_context(host, state: dict, sdk) -> dict:
-    """Per-turn world context: the player's current location block, plus the
-    pre-storyteller travel-intent pass (which may start a journey and add a
-    <travel_plan> block)."""
+    """Zero-latency per-turn world context: deterministic location/exits/
+    route-hint blocks plus non-blocking background preparation queues."""
     world_data = state.get("world_data")
     if not world_data:
         return {}
     ensure_v2(state)
-    await _backfill_rt.ensure_current_node_detailed(host, state)
-    _backfill_rt.kick_background_detail(host, state)
+    node_id = state.get("player_location_node_id")
     if not get_travel(state):
+        if node_id:
+            node = node_index(world_data).get(node_id)
+            if node is not None and node_missing_essentials(node):
+                _backfill_rt.queue_backfill(host, state, [node_id], front=True)
         # Arrived (or standing) somewhere expandable whose interior is still
-        # missing (prefetch missed / on_arrival mode) — start it now.
-        _expansion.maybe_expand_node(host, state, state.get("player_location_node_id"))
-
-    intent_result = {}
-    try:
-        from . import intent as _intent
-        intent_result = await _intent.evaluate_travel_intent(host, state, sdk) or {}
-    except Exception as e:
-        print(f"[wb_worldgen] travel intent failed: {e}")
+        # missing (prefetch missed / on_arrival mode) — queue non-blockingly.
+        _expansion.maybe_expand_node(host, state, node_id)
+    _backfill_rt.kick_background_detail(host, state)
 
     location_context = build_location_context(host, state, world_data)
-    blocks = [b for b in (location_context, intent_result.get("context_string")) if b]
+    route_hint = _build_route_hint(host, state, world_data)
+    blocks = [b for b in (location_context, route_hint) if b]
     result = {}
     if blocks:
         result["context_string"] = "\n".join(blocks)
-    for key in ("module_data", "module_data_replace"):
-        if intent_result.get(key):
-            result[key] = intent_result[key]
+    try:
+        info = _world_shared().current_location_info(state)
+        if info:
+            result["module_data"] = {
+                "wb_worldgen": {
+                    "location_snapshot": {
+                        "node_id": info.get("node_id", ""),
+                        "node_name": info.get("node_name", ""),
+                        "map_id": info.get("map_id", ""),
+                        "map_label": info.get("map_label", ""),
+                        "region": info.get("region", ""),
+                    }
+                }
+            }
+    except Exception:
+        pass
     return result
 
 

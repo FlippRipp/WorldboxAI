@@ -53,7 +53,16 @@ export default function GameMapOverlay({ state = {} }) {
   const [activeMapId, setActiveMapId] = useState(null);
   const [focusNodeId, setFocusNodeId] = useState(null);
   const [expanding, setExpanding] = useState(false);
+  const [expandError, setExpandError] = useState(null);
   const [localSite, setLocalSite] = useState(null); // freshly expanded, pre-refresh
+  const [localMaps, setLocalMaps] = useState({});
+  const [localConns, setLocalConns] = useState([]);
+  const [localRevealed, setLocalRevealed] = useState([]);
+  const focusTimerRef = useRef(null);
+
+  useEffect(() => () => {
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+  }, []);
 
   // Lazy-load the heavy 1,500-line MapRenderer only when the map overlay is opened.
   useEffect(() => {
@@ -83,12 +92,42 @@ export default function GameMapOverlay({ state = {} }) {
   // the session copy, so found ways appear on their own.
   const { mapsById, rootMapId, connections } = useMemo(() => {
     const normalized = normalizeWorldData(worldData);
+    const mergedMaps = { ...(normalized.mapsById || {}), ...localMaps };
+    const baseConns = normalized.connections || [];
+    const seenConnIds = new Set(baseConns.map((c) => c?.id).filter(Boolean));
+    const mergedConns = [
+      ...baseConns,
+      ...localConns.filter((c) => c && (!c.id || !seenConnIds.has(c.id))),
+    ];
     return {
       ...normalized,
-      connections: (normalized.connections || []).filter((c) => !c.hidden),
+      mapsById: mergedMaps,
+      connections: mergedConns.filter((c) => !c.hidden),
     };
-  }, [worldData]);
+  }, [worldData, localMaps, localConns]);
   const hasMaps = Object.keys(mapsById).length > 0;
+
+  const effectiveRevealedIds = useMemo(
+    () => Array.from(new Set([...(revealedNodeIds || []), ...localRevealed])),
+    [revealedNodeIds, localRevealed],
+  );
+
+  // Active journey route waypoints for the currently displayed map.
+  const travelForMap = useMemo(() => {
+    if (!playerTravel) return null;
+    const itinerary = travel?.itinerary;
+    const mapKey = activeMapId || rootMapId;
+    let routeNodes = null;
+    if (itinerary?.segments) {
+      const seg = itinerary.segments.find(
+        (s) => s.kind === 'route' && s.map_id === mapKey && Array.isArray(s.nodes) && s.nodes.length >= 2,
+      );
+      if (seg) routeNodes = seg.nodes;
+    } else if (Array.isArray(travel?.route) && travel.route.length >= 2) {
+      routeNodes = travel.route;
+    }
+    return routeNodes ? { ...playerTravel, routeNodes } : playerTravel;
+  }, [playerTravel, travel, activeMapId, rootMapId]);
 
   // The player's current node + its interior (if expanded). Node ids are
   // globally unique, so search every map's nodes.
@@ -122,15 +161,27 @@ export default function GameMapOverlay({ state = {} }) {
   const exploreInterior = async () => {
     if (!playerNodeId || expanding) return;
     setExpanding(true);
+    setExpandError(null);
     try {
       const res = await api.expandSessionSite(playerNodeId);
       if (res.site) setLocalSite(res.site); // legacy payload
       if (res.map?.map_id) {
+        setLocalMaps((prev) => ({ ...prev, [res.map.map_id]: res.map }));
+        if (Array.isArray(res.connections) && res.connections.length) {
+          setLocalConns((prev) => {
+            const seen = new Set(prev.map((c) => c?.id).filter(Boolean));
+            return [...prev, ...res.connections.filter((c) => c && (!c.id || !seen.has(c.id)))];
+          });
+        }
+        if (Array.isArray(res.revealed_node_ids)) {
+          setLocalRevealed(res.revealed_node_ids);
+        }
         // The world gained a real interior map — jump the view into it.
         setActiveMapId(res.map.map_id);
       }
     } catch (e) {
       console.error('Map expansion failed:', e);
+      setExpandError(e?.message || 'Failed to detail this location.');
     } finally {
       setExpanding(false);
     }
@@ -146,8 +197,12 @@ export default function GameMapOverlay({ state = {} }) {
   // Focus is transient: it zooms the renderer in on the node, then clears so
   // later map switches reset to their default view as usual.
   const focusOn = (nodeId) => {
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
     setFocusNodeId(nodeId);
-    setTimeout(() => setFocusNodeId(null), 4000);
+    focusTimerRef.current = setTimeout(() => {
+      setFocusNodeId(null);
+      focusTimerRef.current = null;
+    }, 4000);
   };
 
   // Allow the mobile Header 1-tap Map icon to toggle this overlay.
@@ -228,6 +283,40 @@ export default function GameMapOverlay({ state = {} }) {
               &times;
             </button>
           </div>
+          {travel && (() => {
+            const eta = Math.max(1, travel.eta_minutes || 1);
+            const done = Math.max(0, travel.minutes_traveled || 0);
+            const pct = Math.min(100, Math.round((done / eta) * 100));
+            const allNodes = Object.values(mapsById).flatMap((m) => m.nodes || []);
+            const destName = allNodes.find((n) => n.id === travel.destination_node_id)?.name || 'destination';
+            return (
+              <div className="px-3 py-1.5 bg-amber-950/30 border-b border-amber-700/40 space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-amber-200 gap-2">
+                  <span className="truncate">
+                    En route to <strong className="text-amber-300">{destName}</strong>
+                    {travel.transport ? ` (${travel.transport})` : ''}
+                  </span>
+                  <span className="text-amber-400 shrink-0">{done}/{eta} min</span>
+                </div>
+                <div className="h-1 bg-gray-800 rounded-full overflow-hidden">
+                  <div className="h-full bg-amber-400 transition-all" style={{ width: `${pct}%` }} />
+                </div>
+              </div>
+            );
+          })()}
+          {expandError && (
+            <div className="flex items-center justify-between px-3 py-1.5 bg-red-950/50 border-b border-red-800/50 text-[11px] text-red-200 gap-2">
+              <span className="truncate">{expandError}</span>
+              <button
+                type="button"
+                onClick={() => setExpandError(null)}
+                className="text-red-300 hover:text-white shrink-0"
+                aria-label="Dismiss error"
+              >
+                &times;
+              </button>
+            </div>
+          )}
           <div className="h-[268px] w-full">
             {hasMaps && MapRendererComp ? (
               <MapRendererComp
@@ -239,10 +328,16 @@ export default function GameMapOverlay({ state = {} }) {
                 onMapChange={handleMapChange}
                 playerMapId={playerMapId}
                 focusNodeId={focusNodeId}
-                playerTravel={playerTravel}
+                playerTravel={travelForMap}
                 fogOfWar={{
                   playerNodeId,
-                  revealedNodeIds: revealedNodeIds || [],
+                  revealedNodeIds: effectiveRevealedIds,
+                }}
+                onHeadHere={(node) => {
+                  window.dispatchEvent(new CustomEvent('wb:compose-action', {
+                    detail: { text: `I head to ${node.name}.` },
+                  }));
+                  setOpen(false);
                 }}
               />
             ) : hasMaps ? (

@@ -53,11 +53,13 @@ later AI what ONE map of this level contains, written in this world's own
 voice; generator_id picks which registered map generator draws maps of this
 level — read the catalog below and choose the best fit for the scale, and
 when nothing fits use world_map (without terrain it degrades to a clean
-abstract node graph); terrain is "yes" ONLY when one map of this level spans
-natural geography (a planet's surface, a continent-scale realm) and should
-get generated elevation, biomes and rivers — "no" for star systems, cities,
-interiors and abstract planes. The LAST level must use the interior
-generator so locations can always open into enterable rooms.
+abstract node graph); "minutes_per_leg" is optional typical travel time in
+minutes for one route leg at this level (e.g. 2 interior, 15 city, 240 world);
+terrain is "yes" ONLY when one map of this level spans natural geography (a
+planet's surface, a continent-scale realm) and should get generated elevation,
+biomes and rivers — "no" for star systems, cities, interiors and abstract
+planes. The LAST level must use the interior generator so locations can always
+open into enterable rooms.
 
 parallel_maps declares maps that exist SIDE BY SIDE with the root map at the
 very top of the hierarchy, joined by a handful of crossings — a D&D
@@ -113,6 +115,14 @@ def normalize_hierarchy_design(data, implemented_generator_ids,
         }
         if generator_id == "interior":
             level["nestable"] = True
+        mpl = raw.get("minutes_per_leg")
+        if mpl is not None and not isinstance(mpl, bool):
+            try:
+                mpl_f = float(mpl)
+                if mpl_f > 0:
+                    level["minutes_per_leg"] = round(mpl_f, 1) if mpl_f % 1 else int(mpl_f)
+            except (TypeError, ValueError):
+                pass
         # Terrain rasters are a world_map capability; the flag is meaningless
         # (and dropped) on other generators.
         terrain = raw.get("terrain")
@@ -128,14 +138,21 @@ def normalize_hierarchy_design(data, implemented_generator_ids,
         else:
             from wbworldgen.worldgen.migrate import DEFAULT_LEVELS
             levels = [dict(l) for l in DEFAULT_LEVELS]
-    if all(l.get("generator_id") != "interior" for l in levels):
-        levels = levels[:MAX_LEVELS - 1] + [dict(_INTERIOR_LEVEL)]
+    non_interiors = [l for l in levels if l.get("generator_id") != "interior"]
+    interiors = [l for l in levels if l.get("generator_id") == "interior"]
+    if not interiors:
+        levels = non_interiors[:MAX_LEVELS - 1] + [dict(_INTERIOR_LEVEL)]
+    else:
+        levels = (non_interiors + interiors)[:MAX_LEVELS]
     if (map_style == "city" and "city_roadnet" in implemented
             and levels[0].get("generator_id") != "city_roadnet"):
         # The (player-reviewed) world design declared the whole world one
         # city — the root map is a street network, whatever the LLM said
         # (and whatever fallback the junk case landed on).
         levels[0]["generator_id"] = "city_roadnet"
+    elif (map_style == "terrain" and "world_map" in implemented
+            and levels[0].get("generator_id") != "world_map"):
+        levels[0]["generator_id"] = "world_map"
 
     parallel_maps = []
     for raw in data.get("parallel_maps") or []:
@@ -202,6 +219,7 @@ class HierarchyDesignStep(Step):
             "guidance": {"type": "text", "label": "What one map of this level contains"},
             "generator_id": {"type": "string", "label": "Map Generator"},
             "terrain": {"type": "string", "label": "Physical terrain (yes/no)"},
+            "minutes_per_leg": {"type": "number", "label": "Minutes per Travel Leg", "description": "Typical minutes between adjacent places at this level (e.g. 2 interior, 15 city, 240 world)."},
         }},
         "parallel_maps": {"type": "list", "label": "Parallel Maps", "rerollable": True, "item_schema": {
             "label": {"type": "string", "label": "Name"},

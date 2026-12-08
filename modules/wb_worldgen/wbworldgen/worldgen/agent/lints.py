@@ -13,9 +13,11 @@ and enough ids to act on (``map_id``, ``node_ids``…). Aggregate kinds
 a fresh pre-enrichment world lints readable instead of drowning (P9:
 structural budgets)."""
 
+import math
+
 from wbworldgen.mapmodel import join_key
 from wbworldgen.worldgen import mapspace as _ms
-from wbworldgen.worldgen.enrichment.context import LINK_TOKEN as _LINK_TOKEN
+from wbworldgen.worldgen.enrichment.context import LINK_TOKEN as _LINK_TOKEN, is_named
 
 
 def lint_world(compiled: dict, map_id: str = None, major_floor: int = None) -> dict:
@@ -105,7 +107,37 @@ def lint_world(compiled: dict, map_id: str = None, major_floor: int = None) -> d
         # Link tokens in the prose fields (surface description + the
         # storyteller-only additional_details — same rules for both, N8 of
         # docs/design/node_info_layering_plan.md).
+        cfg = rec.get("config") or {}
+        span = min(float(cfg.get("map_width", 1000.0) or 1000.0),
+                   float(cfg.get("map_height", 1000.0) or 1000.0))
+        by_local_key = {join_key(n["name"]): n for n in nodes if n.get("name")}
         for n in nodes:
+            if n.get("name") and not is_named(n["name"]):
+                problems.append({
+                    "kind": "placeholder_name", "map_id": mid, "node_id": n.get("id"),
+                    "name": n.get("name", ""),
+                    "message": f"Node {n.get('id')} on map '{mid}' has placeholder name {n.get('name')!r}. "
+                               "Replace it with a setting-fitting name via edit_node."})
+            if n.get("part_of") and n.get("relation") != "separate":
+                anchor = by_local_key.get(join_key(n["part_of"]))
+                if anchor is not None and anchor.get("id") != n.get("id"):
+                    dist = math.hypot(
+                        float(n.get("x", 0.0) or 0.0) - float(anchor.get("x", 0.0) or 0.0),
+                        float(n.get("y", 0.0) or 0.0) - float(anchor.get("y", 0.0) or 0.0),
+                    )
+                    wrong_region = (
+                        n.get("region") and anchor.get("region")
+                        and join_key(n["region"]) != join_key(anchor["region"])
+                    )
+                    if dist > 0.28 * span or wrong_region:
+                        problems.append({
+                            "kind": "scattered_compound", "map_id": mid,
+                            "node_id": n.get("id"),
+                            "anchor_node_id": anchor.get("id"),
+                            "message": f"Location {n.get('id')} ({n.get('name')}) belongs to '{anchor.get('name')}' "
+                                       f"({anchor.get('id')}) on map '{mid}' but sits too far away "
+                                       f"(dist={dist:.1f}, region={n.get('region') or '?'} vs {anchor.get('region') or '?'}). "
+                                       "Move it beside its parent with move_node."})
             for prose_field in ("description", "additional_details"):
                 text = n.get(prose_field) or ""
                 broken, unresolved = [], []

@@ -177,6 +177,32 @@ def add_node(services, world_id: str, map_id: str, near_node_id: str,
             "edges": edges, "warnings": []}
 
 
+def move_node(services, world_id: str, map_id: str, node_id: str,
+              near_node_id: str, reconnect: bool = True) -> dict:
+    """Move an existing node next to ``near_node_id`` on ``map_id``, inheriting
+    its region and optionally adding an edge between them."""
+    compiled = _compiled(services, world_id)
+    record = _require_map(compiled, map_id)
+    node = _require_node_on_map(compiled, map_id, node_id)
+    anchor = _require_node_on_map(compiled, map_id, near_node_id)
+    if node_id == near_node_id:
+        raise SurgeryError("move_node needs two different nodes.")
+    temp_record = dict(record)
+    temp_record["nodes"] = [n for n in (record.get("nodes") or []) if n.get("id") != node_id]
+    x, y = grow_position(temp_record, [anchor])
+    moved = services.enrichment_store.move_map_node(
+        world_id, map_id, node_id, x, y,
+        region=anchor.get("region"),
+        reconnect_to_id=near_node_id if reconnect else None,
+    )
+    if moved is None:
+        raise SurgeryError(
+            f"Map '{map_id}' exists in the compiled world but has no "
+            "persisted home — it cannot be edited structurally.")
+    services.compiled.invalidate(world_id)
+    return {**moved, "map_id": map_id, "near_node_id": near_node_id, "warnings": []}
+
+
 def remove_node(services, world_id: str, node_id: str) -> dict:
     """Remove a node, cascading its edges and region membership. Refuses
     (S1) while a child map anchors on it or a connection references it;

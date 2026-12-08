@@ -2,6 +2,7 @@ import re
 import random
 from copy import deepcopy
 from typing import Any
+from backend.engine import world_shared as _world_shared
 from backend.engine.st_macros import STMacroContext
 from backend.engine.narrative_voice import (
     DEFAULT_PERSPECTIVE,
@@ -202,7 +203,7 @@ AVAILABLE_MACROS = [
     {"key": "${world_lethality}", "description": "Lethality score (0-10)"},
     {"key": "${world_premise}", "description": "World premise/lore"},
     {"key": "${world_conflict}", "description": "Central conflict"},
-    {"key": "${player_location}", "description": "Current player location node ID"},
+    {"key": "${player_location}", "description": "Current player location name (or node ID if unnamed)"},
     {"key": "${player_region}", "description": "Current player region name"},
     {"key": "${player_layer}", "description": "Current player layer (overworld, underground, etc.)"},
     {"key": "${player_layer_desc}", "description": "Current layer description (terrain, climate, etc.)"},
@@ -324,6 +325,8 @@ class PromptCompiler:
         player_char = characters.get("default_player") or {}
         voice = resolve_narrative_voice(state, settings=self.settings)
         lethality = rules.get("lethality")
+        loc_info = _world_shared.current_location_info(state)
+        resolved_loc = (loc_info.get("node_name") or "").strip() or str(state.get("player_location_node_id") or "Unknown")
         substitutions = {
             "${player_name}": (player_char.get("name") or "").strip() or "Adventurer",
             "${narrative_perspective}": perspective_short_label(voice["perspective"]),
@@ -336,8 +339,8 @@ class PromptCompiler:
             "${world_lethality}": str(lethality if lethality is not None and lethality != "" else "5"),
             "${world_premise}": str(lore.get("premise") or ""),
             "${world_conflict}": str(lore.get("central_conflict") or ""),
-            "${player_location}": str(state.get("player_location_node_id") or "Unknown"),
-            "${player_region}": str(state.get("player_location_region") or "Unknown"),
+            "${player_location}": resolved_loc,
+            "${player_region}": str(loc_info.get("region") or state.get("player_location_region") or "Unknown"),
             "${player_layer}": self._get_layer_name(state),
             "${player_layer_desc}": self._get_layer_desc(state),
             "${turn_number}": str(state.get("turn", 0)),

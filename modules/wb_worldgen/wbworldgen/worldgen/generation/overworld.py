@@ -169,37 +169,74 @@ class WorldMapGenerator:
                           type=node_type, importance=imp, region=rname,
                           layer_id=id_prefix.rstrip("_"))
 
-        # 1b) Anchored locations follow their parent. "inside" attaches to the
-        #     parent node (revealed when it is expanded); "adjacent" samples a
-        #     habitable cell close to the parent. Unresolvable anchors fall
-        #     back to plain suitability placement so authored content is never
-        #     dropped.
+        # 1b) Anchored locations follow their parent (fixed-point multi-pass).
         if deferred_anchored:
             placed_by_name = {join_key(n.name): n for n in nodes if n.name}
             general = self._general_field(fields)
             rows, cols = np.meshgrid(np.arange(res), np.arange(res), indexing="ij")
-            for rname, loc in deferred_anchored:
-                anchor = placed_by_name.get(join_key(loc.get("part_of", "")))
-                if anchor is not None and loc.get("relation") == "inside":
-                    contained = anchor.contained_locations
-                    if join_key(loc.get("name", "")) not in {
-                            join_key(c.get("name", "")) for c in contained}:
-                        contained.append({"name": loc.get("name", ""),
-                                          "description": loc.get("description", "")})
-                    continue
-                if anchor is not None:
+            remaining = list(deferred_anchored)
+            while remaining:
+                next_remaining = []
+                progressed = False
+                for rname, loc in remaining:
+                    rel = loc.get("relation") or "adjacent"
+                    if rel == "separate":
+                        progressed = True
+                        pt = _tp.sample_points(
+                            general, 1, res, map_width, map_height, self.np_rng,
+                            min_sep_cells=2.0, taken=taken_cells)
+                        if pt:
+                            x, y, r, c = pt[0]
+                            taken_cells.append((r, c))
+                            node = _new_node(
+                                x, y, name=loc.get("name", ""),
+                                description=loc.get("description", "") or "",
+                                type="settlement" if loc.get("category") == "settlement" else "landmark",
+                                importance=8 if loc.get("category") == "settlement" else 6,
+                                region=rname, layer_id=id_prefix.rstrip("_"))
+                            placed_by_name[join_key(node.name)] = node
+                        continue
+                    anchor = placed_by_name.get(join_key(loc.get("part_of", "")))
+                    if anchor is None:
+                        next_remaining.append((rname, loc))
+                        continue
+                    progressed = True
+                    if rel == "inside":
+                        contained = anchor.contained_locations
+                        if join_key(loc.get("name", "")) not in {
+                                join_key(c.get("name", "")) for c in contained}:
+                            contained.append({"name": loc.get("name", ""),
+                                              "description": loc.get("description", "")})
+                        placed_by_name.setdefault(join_key(loc.get("name", "")), anchor)
+                        continue
                     ar = min(res - 1, max(0, int(anchor.y / map_height * res)))
                     ac = min(res - 1, max(0, int(anchor.x / map_width * res)))
-                    sigma = max(3.0, res * 0.04)
+                    sigma = max(2.5, res * (0.06 if rel == "near" else 0.03))
                     proximity = np.exp(-(((rows - ar) ** 2 + (cols - ac) ** 2)
                                          / (2 * sigma ** 2)))
                     mask = np.where(general > -1e8,
                                     np.maximum(general, 0.05) * (proximity + 1e-9),
                                     -1e9)
-                else:
-                    mask = general
+                    pt = _tp.sample_points(
+                        mask, 1, res, map_width, map_height, self.np_rng,
+                        min_sep_cells=1.5, taken=taken_cells)
+                    if not pt:
+                        continue
+                    x, y, r, c = pt[0]
+                    taken_cells.append((r, c))
+                    node = _new_node(
+                        x, y, name=loc.get("name", ""),
+                        description=loc.get("description", "") or "",
+                        type="settlement" if loc.get("category") == "settlement" else "landmark",
+                        importance=8 if loc.get("category") == "settlement" else 6,
+                        region=rname, layer_id=id_prefix.rstrip("_"))
+                    placed_by_name[join_key(node.name)] = node
+                remaining = next_remaining
+                if not progressed:
+                    break
+            for rname, loc in remaining:
                 pt = _tp.sample_points(
-                    mask, 1, res, map_width, map_height, self.np_rng,
+                    general, 1, res, map_width, map_height, self.np_rng,
                     min_sep_cells=2.0, taken=taken_cells)
                 if not pt:
                     continue
@@ -1288,5 +1325,461 @@ def generate_multilayer_map(
             "map_width": map_width,
             "map_height": map_height,
             "generated_from": compiled_world.get("generated_from", ""),
+        },
+    }
+
+
+def _collect_authored_overworld_locations(compiled_world: dict,
+                                          explicit_locations: list = None) -> tuple[list, list]:
+    """Flatten authored locations + region metadata from ``compiled_world``."""
+    region_data = (compiled_world.get("regions") or {}).get("regions") or []
+    if explicit_locations:
+        return list(explicit_locations), region_data
+    locs: list[dict] = []
+    seen: set[str] = set()
+    for reg in region_data:
+        rname = str(reg.get("name") or "").strip()
+        for loc in reg.get("named_locations") or []:
+            nm = str(loc.get("name") or "").strip()
+            if not nm or join_key(nm) in seen:
+                continue
+            seen.add(join_key(nm))
+            entry = dict(loc)
+            if rname and not entry.get("region"):
+                entry["region"] = rname
+            locs.append(entry)
+    for m in ((compiled_world.get("maps") or {}).values() if isinstance(compiled_world.get("maps"), dict) else []):
+        for lm in m.get("landmarks") or []:
+            if not isinstance(lm, dict):
+                continue
+            nm = str(lm.get("name") or "").strip()
+            if not nm or join_key(nm) in seen:
+                continue
+            seen.add(join_key(nm))
+            locs.append({
+                "name": nm,
+                "category": "landmark",
+                "description": str(lm.get("description") or "").strip(),
+                "environment": str(lm.get("environment") or "").strip(),
+                "region": str(lm.get("region") or "").strip(),
+                "part_of": str(lm.get("part_of") or "").strip(),
+                "relation": str(lm.get("relation") or "").strip(),
+            })
+    return locs, region_data
+
+
+def build_authored_overworld_map(spec: dict) -> dict:
+    """Build an intentional, semantics-first overworld map dict.
+
+    Places ONLY authored named locations (zero generic filler nodes), honors
+    ``part_of`` / ``relation`` compound clustering, builds terrain-respecting
+    overland roads plus sea lanes across open water, and assigns realistic
+    travel ``minutes`` scaled by ``minutes_per_leg``.
+    """
+    from wbworldgen.worldgen import region_affinity as _ra
+    from wbworldgen.worldgen import roads as _roads
+    from wbworldgen.worldgen import terrain_placement as _tp
+
+    compiled = spec.get("compiled_world") or {}
+    map_width = float(spec.get("map_width") or 1000.0)
+    map_height = float(spec.get("map_height") or 1000.0)
+    seed = int(spec.get("seed") or random.randint(1, 2**31 - 1))
+    id_prefix = spec.get("id_prefix", "") or ""
+    terrain = spec.get("terrain")
+    minutes_per_leg = float(spec.get("minutes_per_leg") or 240.0)
+    rng = random.Random(seed)
+    np_rng = np.random.RandomState(seed)
+
+    authored_locs, region_data = _collect_authored_overworld_locations(
+        compiled, spec.get("locations")
+    )
+    if not authored_locs and region_data:
+        authored_locs = [
+            {
+                "name": f"{reg.get('name', 'Region')} Crossing",
+                "category": "settlement",
+                "description": reg.get("description", ""),
+                "region": reg.get("name", ""),
+            }
+            for reg in region_data if reg.get("name")
+        ]
+    if not authored_locs:
+        authored_locs = [
+            {"name": "Central Haven", "category": "settlement", "description": "", "region": ""}
+        ]
+
+    has_terrain = bool(terrain and isinstance(terrain, dict) and terrain.get("height") is not None)
+    nodes: list[dict] = []
+    taken_cells: list[tuple] = []
+
+    def _add_node(x: float, y: float, loc: dict, *, anchor: dict = None) -> dict:
+        nid = f"{id_prefix}n_{len(nodes):04d}"
+        cat = str(loc.get("category") or "landmark").lower()
+        ntype = "port" if (cat == "settlement" and "port" in str(loc.get("name", "")).lower()) else (
+            "settlement" if cat == "settlement" else "landmark"
+        )
+        imp = 8 if ntype in ("settlement", "port") else 6
+        node = {
+            "id": nid,
+            "name": str(loc.get("name") or "").strip(),
+            "type": ntype,
+            "x": round(min(max(float(x), 20.0), map_width - 20.0), 4),
+            "y": round(min(max(float(y), 20.0), map_height - 20.0), 4),
+            "importance": imp,
+            "description": str(loc.get("description") or "").strip(),
+            "label_description": str(loc.get("label_description") or "").strip(),
+            "region": str(loc.get("region") or (anchor.get("region") if anchor else "") or "").strip(),
+            "layer_id": id_prefix.rstrip("_"),
+        }
+        if anchor is not None:
+            cid = anchor.get("compound_id") or f"cmp_{anchor['id']}"
+            anchor["compound_id"] = cid
+            node["compound_id"] = cid
+            node["part_of"] = anchor["name"]
+            if loc.get("relation"):
+                node["relation"] = loc["relation"]
+        elif loc.get("compound"):
+            node["compound_id"] = str(loc["compound"])
+        nodes.append(node)
+        return node
+
+    standalone = [l for l in authored_locs if not l.get("part_of") or l.get("relation") == "separate"]
+    anchored = [l for l in authored_locs if l.get("part_of") and l.get("relation") != "separate"]
+
+    region_idx_by_key = {join_key(r.get("name", "")): i for i, r in enumerate(region_data) if r.get("name")}
+    placed_by_name: dict[str, dict] = {}
+
+    if has_terrain:
+        res = int(terrain["height"].shape[0])
+        fields = _tp.suitability_fields(terrain)
+        region_of_cell = _ra.partition_regions(
+            region_data, terrain, fields, map_width, map_height, np_rng
+        )
+        region_full = _ra.upsample_region_grid(region_of_cell, res)
+        gen_city = fields["city"]
+        gen_land = np.where(~np.asarray(terrain["water"]).astype(bool), np.maximum(gen_city, 0.05), -1e9)
+        rows, cols = np.meshgrid(np.arange(res), np.arange(res), indexing="ij")
+
+        for loc in standalone:
+            rkey = join_key(loc.get("region", ""))
+            ridx = region_idx_by_key.get(rkey)
+            terr_mask = (region_full == ridx) if ridx is not None else None
+            has_terr = bool(terr_mask is not None and terr_mask.any())
+            if loc.get("category") == "settlement":
+                fld = fields["port"] if "port" in str(loc.get("name", "")).lower() else fields["city"]
+                if has_terr:
+                    fld = np.where(terr_mask, fld, -1e9)
+                pts = _tp.sample_points(
+                    fld, 1, res, map_width, map_height, np_rng,
+                    min_sep_cells=max(3.0, res * 0.06), taken=taken_cells,
+                )
+            else:
+                pt = _tp.place_landmark(
+                    loc.get("environment", ""), terrain, fields, res,
+                    map_width, map_height, np_rng, taken_cells,
+                    region_mask=terr_mask if has_terr else None,
+                )
+                pts = [pt] if pt else []
+            if not pts:
+                pts = _tp.sample_points(
+                    gen_land, 1, res, map_width, map_height, np_rng,
+                    min_sep_cells=max(2.0, res * 0.04), taken=taken_cells,
+                )
+            if pts:
+                x, y, r, c = pts[0]
+                taken_cells.append((r, c))
+                node = _add_node(x, y, loc)
+                placed_by_name[join_key(node["name"])] = node
+
+        def _place_near_terrain(anchor_node: dict, loc: dict, rel: str):
+            ar = min(res - 1, max(0, int(anchor_node["y"] / map_height * res)))
+            ac = min(res - 1, max(0, int(anchor_node["x"] / map_width * res)))
+            sigma = max(2.5, res * (0.06 if rel == "near" else 0.025))
+            prox = np.exp(-(((rows - ar) ** 2 + (cols - ac) ** 2) / (2 * sigma ** 2)))
+            mask = np.where(gen_land > -1e8, np.maximum(gen_land, 0.05) * (prox + 1e-9), -1e9)
+            pts = _tp.sample_points(mask, 1, res, map_width, map_height, np_rng, min_sep_cells=1.5, taken=taken_cells)
+            if pts:
+                x, y, r, c = pts[0]
+                taken_cells.append((r, c))
+            else:
+                ang = rng.uniform(0, 2 * math.pi)
+                x = anchor_node["x"] + math.cos(ang) * 28.0
+                y = anchor_node["y"] + math.sin(ang) * 28.0
+            node = _add_node(x, y, loc, anchor=anchor_node)
+            placed_by_name[join_key(node["name"])] = node
+    else:
+        # Abstract / no-terrain overworld: distribute regions around well-spaced anchors.
+        n_reg = max(1, len(region_data))
+        reg_centers: dict[str, tuple[float, float]] = {}
+        cx, cy = map_width / 2.0, map_height / 2.0
+        radius = min(map_width, map_height) * 0.28
+        for i, r in enumerate(region_data):
+            nm = r.get("name", "")
+            if not nm:
+                continue
+            ang = 2 * math.pi * i / max(1, n_reg) + rng.uniform(-0.2, 0.2)
+            dist = radius * (0.75 + 0.35 * ((i % 2) or 0.5))
+            reg_centers[join_key(nm)] = (
+                cx + math.cos(ang) * dist,
+                cy + math.sin(ang) * dist,
+            )
+
+        occupied_xy: list[tuple[float, float]] = []
+
+        def _pick_free_xy(center_xy: tuple[float, float], spread: float, min_sep: float):
+            for attempt in range(40):
+                ang = rng.uniform(0, 2 * math.pi)
+                rdist = spread * (0.25 + 0.75 * (attempt / 40.0))
+                px = min(max(center_xy[0] + math.cos(ang) * rdist, 45.0), map_width - 45.0)
+                py = min(max(center_xy[1] + math.sin(ang) * rdist, 45.0), map_height - 45.0)
+                if all(math.hypot(px - ox, py - oy) >= min_sep for ox, oy in occupied_xy):
+                    occupied_xy.append((px, py))
+                    return px, py
+            px = min(max(center_xy[0] + rng.uniform(-spread, spread), 45.0), map_width - 45.0)
+            py = min(max(center_xy[1] + rng.uniform(-spread, spread), 45.0), map_height - 45.0)
+            occupied_xy.append((px, py))
+            return px, py
+
+        for loc in standalone:
+            center = reg_centers.get(join_key(loc.get("region", "")), (cx, cy))
+            px, py = _pick_free_xy(center, min(map_width, map_height) * 0.16, 65.0)
+            node = _add_node(px, py, loc)
+            placed_by_name[join_key(node["name"])] = node
+
+        def _place_near_terrain(anchor_node: dict, loc: dict, rel: str):
+            spread = min(map_width, map_height) * (0.06 if rel == "near" else 0.03)
+            px, py = _pick_free_xy((anchor_node["x"], anchor_node["y"]), spread, 26.0)
+            node = _add_node(px, py, loc, anchor=anchor_node)
+            placed_by_name[join_key(node["name"])] = node
+
+    # Multi-pass fixed-point resolution for anchored places & compounds.
+    remaining = list(anchored)
+    while remaining:
+        next_remaining = []
+        progressed = False
+        for loc in remaining:
+            rel = loc.get("relation") or "adjacent"
+            anchor = placed_by_name.get(join_key(loc.get("part_of", "")))
+            if anchor is None:
+                next_remaining.append(loc)
+                continue
+            progressed = True
+            if rel == "inside":
+                contained = anchor.setdefault("contained_locations", [])
+                if join_key(loc.get("name", "")) not in {join_key(c.get("name", "")) for c in contained}:
+                    contained.append({
+                        "name": loc.get("name", ""),
+                        "description": loc.get("description", ""),
+                    })
+                placed_by_name.setdefault(join_key(loc.get("name", "")), anchor)
+                continue
+            _place_near_terrain(anchor, loc, rel)
+        remaining = next_remaining
+        if not progressed:
+            break
+
+    for loc in remaining:
+        anchor_fallback = nodes[0] if nodes else None
+        if anchor_fallback is not None:
+            _place_near_terrain(anchor_fallback, loc, "near")
+
+    # Build connected routes (terrain-aware overland + sea lanes) and playable edges.
+    edges: list[dict] = []
+    road_data: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    by_id = {n["id"]: n for n in nodes}
+
+    def _add_edge(u_id: str, v_id: str, distance: float, *, tier: str = "road",
+                  minutes: int = None, kind: str = ""):
+        pk = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+        if pk in seen_pairs or u_id == v_id:
+            return
+        seen_pairs.add(pk)
+        edge = {"from": u_id, "to": v_id, "distance": round(max(1.0, float(distance)), 1)}
+        if kind:
+            edge["kind"] = kind
+        elif tier == "sea":
+            edge["kind"] = "sea_lane"
+        if minutes is not None:
+            edge["minutes"] = max(5, int(minutes))
+        edges.append(edge)
+
+    # First wire guaranteed intra-compound links.
+    for n in nodes:
+        if n.get("part_of"):
+            parent = placed_by_name.get(join_key(n["part_of"]))
+            if parent and parent["id"] != n["id"]:
+                d = math.hypot(n["x"] - parent["x"], n["y"] - parent["y"])
+                _add_edge(
+                    parent["id"], n["id"], d, tier="path",
+                    minutes=max(5, round(minutes_per_leg * 0.1)), kind="compound",
+                )
+
+    n_nodes = len(nodes)
+    if n_nodes >= 2:
+        if has_terrain:
+            full_res = int(terrain["height"].shape[0])
+            route_res = min(_roads._ROUTE_RES, full_res)
+            cost_grid = _roads.build_cost_grid(terrain, route_res)
+            water_low = _roads._downsample(np.asarray(terrain["water"]).astype(bool), route_res)
+            R = cost_grid.shape[0]
+
+            def _to_cell(nd: dict) -> tuple[int, int]:
+                c = int(np.clip(round(nd["x"] / max(1e-6, map_width) * (R - 1)), 0, R - 1))
+                r = int(np.clip(round(nd["y"] / max(1e-6, map_height) * (R - 1)), 0, R - 1))
+                return (r, c)
+
+            cells = [_to_cell(n) for n in nodes]
+            dists, prevs = [], []
+            for cell in cells:
+                d_arr, p_arr = _roads._dijkstra(cost_grid, cell)
+                dists.append(d_arr)
+                prevs.append(p_arr)
+            pair_cost = [
+                [float(dists[i][cells[j][0] * R + cells[j][1]]) for j in range(n_nodes)]
+                for i in range(n_nodes)
+            ]
+        else:
+            water_low = None
+            R = 1
+            cells, prevs = [], []
+            pair_cost = [
+                [
+                    math.hypot(nodes[i]["x"] - nodes[j]["x"], nodes[i]["y"] - nodes[j]["y"])
+                    for j in range(n_nodes)
+                ]
+                for i in range(n_nodes)
+            ]
+
+        # Prim's MST across all nodes using least-cost / Euclidean matrix.
+        in_tree = {0}
+        chosen_pairs: list[tuple[int, int]] = []
+        while len(in_tree) < n_nodes:
+            best = (math.inf, -1, -1)
+            for i in in_tree:
+                for j in range(n_nodes):
+                    if j in in_tree:
+                        continue
+                    c = pair_cost[i][j]
+                    if c < best[0]:
+                        best = (c, i, j)
+            _, i, j = best
+            if j < 0:
+                break
+            in_tree.add(j)
+            chosen_pairs.append((min(i, j), max(i, j)))
+
+        # Add 1-2 short cross-links between major hubs for natural route loops.
+        chosen_set = set(chosen_pairs)
+        degree = {i: 0 for i in range(n_nodes)}
+        for i, j in chosen_pairs:
+            degree[i] += 1
+            degree[j] += 1
+        candidates = sorted(
+            (pair_cost[i][j], i, j)
+            for i in range(n_nodes)
+            for j in range(i + 1, n_nodes)
+            if (i, j) not in chosen_set and (not nodes[i].get("part_of") or not nodes[j].get("part_of"))
+        )
+        max_extras = min(max(2, n_nodes // 3), len(candidates))
+        added_extras = 0
+        for _, i, j in candidates:
+            if added_extras >= max_extras:
+                break
+            if degree[i] >= 4 or degree[j] >= 4:
+                continue
+            chosen_pairs.append((i, j))
+            chosen_set.add((i, j))
+            degree[i] += 1
+            degree[j] += 1
+            added_extras += 1
+
+        straight_dists = [
+            math.hypot(nodes[i]["x"] - nodes[j]["x"], nodes[i]["y"] - nodes[j]["y"])
+            for i, j in chosen_pairs
+        ]
+        median_dist = sorted(straight_dists)[len(straight_dists) // 2] if straight_dists else 120.0
+        median_dist = max(median_dist, 1.0)
+
+        for i, j in chosen_pairs:
+            u, v = nodes[i], nodes[j]
+            euclid = math.hypot(u["x"] - v["x"], u["y"] - v["y"])
+            minutes = max(15, round((euclid / median_dist) * minutes_per_leg))
+            if has_terrain and math.isfinite(pair_cost[i][j]):
+                cpath = _roads._reconstruct(prevs[i], cells[i], cells[j], R)
+                water_steps = sum(1 for rr, cc in cpath if bool(water_low[rr, cc])) if water_low is not None else 0
+                is_sea = water_steps >= 2
+                if is_sea:
+                    # Smooth overwater sea-lane arc between shores/ports.
+                    mx = (u["x"] + v["x"]) / 2.0
+                    my = (u["y"] + v["y"]) / 2.0
+                    dx, dy = v["x"] - u["x"], v["y"] - u["y"]
+                    curve = (mx - dy * 0.08, my + dx * 0.08)
+                    pts = [[round(u["x"], 2), round(u["y"], 2)],
+                           [round(curve[0], 2), round(curve[1], 2)],
+                           [round(v["x"], 2), round(v["y"], 2)]]
+                    tier = "sea"
+                    minutes = max(30, round(minutes * 0.75))
+                else:
+                    pts_raw = [(cc / (R - 1) * map_width, rr / (R - 1) * map_height) for rr, cc in cpath]
+                    pts_sm = _roads._chaikin(pts_raw, iterations=2) if len(pts_raw) >= 2 else [(u["x"], u["y"]), (v["x"], v["y"])]
+                    pts = [[round(x, 2), round(y, 2)] for x, y in pts_sm]
+                    tier = "road" if (u["type"] in ("settlement", "port") and v["type"] in ("settlement", "port")) else "path"
+                _add_edge(u["id"], v["id"], euclid, tier=tier, minutes=minutes)
+                road_data.append({
+                    "from": u["id"],
+                    "to": v["id"],
+                    "path": pts,
+                    "cost": round(pair_cost[i][j], 2),
+                    "tier": tier,
+                    "importance": 4 if tier in ("road", "sea") else 2,
+                })
+            else:
+                _add_edge(u["id"], v["id"], euclid, tier="road", minutes=minutes)
+                road_data.append({
+                    "from": u["id"],
+                    "to": v["id"],
+                    "path": [[round(u["x"], 2), round(u["y"], 2)], [round(v["x"], 2), round(v["y"], 2)]],
+                    "cost": round(euclid, 1),
+                    "tier": "road",
+                    "importance": 4,
+                })
+
+    # Ensure minutes set on any edge that slipped through without it.
+    for e in edges:
+        e.setdefault("minutes", max(15, round(minutes_per_leg)))
+
+    regions_out = []
+    if region_data:
+        by_reg: dict[str, list[dict]] = {r.get("name", ""): [] for r in region_data if r.get("name")}
+        for n in nodes:
+            if n.get("region") in by_reg:
+                by_reg[n["region"]].append(n)
+        for rname, members in by_reg.items():
+            if not members:
+                continue
+            center = max(members, key=lambda n: n.get("importance", 0))
+            regions_out.append({
+                "region_name": rname,
+                "node_ids": [m["id"] for m in members],
+                "center_node_id": center["id"],
+            })
+
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "regions": regions_out,
+        "roads": road_data,
+        "generator_id": "world_map",
+        "config": {
+            "total_nodes": len(nodes),
+            "map_width": map_width,
+            "map_height": map_height,
+            "seed": seed,
+            "has_terrain": has_terrain,
+            "intentional": True,
+            "minutes_per_leg": minutes_per_leg,
+            "generator_id": "world_map",
+            "generated_from": compiled.get("generated_from", ""),
         },
     }

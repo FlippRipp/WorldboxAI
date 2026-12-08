@@ -271,6 +271,13 @@ class SaveManager:
             for mod_name, mod_data in state["module_data"].items():
                 with open(save_path / "Module_States" / f"{mod_name}.json", "w", encoding="utf-8") as f:
                     json.dump(mod_data, f, indent=2)
+
+        # Persist save-scoped world_data when present in state.
+        if isinstance(state.get("world_data"), dict) and state["world_data"]:
+            world_dir = save_path / "World"
+            world_dir.mkdir(exist_ok=True)
+            with open(world_dir / "world_data.json", "w", encoding="utf-8") as f:
+                json.dump(state["world_data"], f, indent=2)
                     
         # Create Snapshot
         self._create_snapshot(save_id, turn_number)
@@ -401,6 +408,10 @@ class SaveManager:
                 for file in files:
                     fpath = os.path.join(root, file)
                     zipf.write(fpath, os.path.join("Module_States", file))
+
+            world_file = save_path / "World" / "world_data.json"
+            if world_file.exists():
+                zipf.write(world_file, os.path.join("World", "world_data.json"))
                     
         # Cleanup old snapshots (keep last 10)
         snaps = sorted(list((save_path / "Snapshots").glob("turn_*.zip")), 
@@ -559,9 +570,20 @@ class SaveManager:
                     for root, dirs, files in os.walk(base):
                         for file in files:
                             zipf.write(os.path.join(root, file), os.path.join(sub, file))
+            world_file = save_path / "World" / "world_data.json"
+            if world_file.exists():
+                zipf.write(world_file, os.path.join("World", "world_data.json"))
 
     def _restore_full_workspace(self, save_id: str, src_zip: Path) -> dict:
         save_path = self.saves_dir / save_id
+        meta_path = save_path / "Core" / "metadata.json"
+        live_meta = {}
+        if meta_path.exists():
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    live_meta = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                live_meta = {}
         for f in (save_path / "Characters").glob("*.json"): f.unlink()
         for f in (save_path / "Module_States").glob("*.json"): f.unlink()
         with zipfile.ZipFile(src_zip, 'r') as zipf:
@@ -569,6 +591,22 @@ class SaveManager:
             zipf.extractall(save_path)
         if 'Core/nsfw.json' not in names:
             (save_path / 'Core' / 'nsfw.json').unlink(missing_ok=True)
+        # Preserve non-turn identity keys (display_name, lorebook_ids, world_id)
+        # across variant switches, matching _extract_turn_snapshot.
+        if meta_path.exists() and live_meta:
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    restored_meta = json.load(f)
+                changed = False
+                for id_key in ("display_name", "lorebook_ids", "world_id"):
+                    if id_key in live_meta and live_meta[id_key] != restored_meta.get(id_key):
+                        restored_meta[id_key] = live_meta[id_key]
+                        changed = True
+                if changed:
+                    with open(meta_path, "w", encoding="utf-8") as f:
+                        json.dump(restored_meta, f, indent=2)
+            except (json.JSONDecodeError, OSError):
+                pass
         self._pack_save(save_id)
         return self.load_save(save_id)
 

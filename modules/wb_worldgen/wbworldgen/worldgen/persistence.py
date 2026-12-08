@@ -583,6 +583,52 @@ class WorldPersistence:
             self.write_enrichment_to_disk(world_id)
         return result
 
+    def move_map_node(self, world_id: str, map_id: str, node_id: str,
+                      x: float, y: float, *, region: str = None,
+                      reconnect_to_id: str = None) -> dict | None:
+        """Move an existing node to ``(x, y)`` (optionally updating region and
+        adding an edge to ``reconnect_to_id``) through the persisted map path."""
+        def _mutate(record: dict):
+            nodes = record.get("nodes") or []
+            target = next((n for n in nodes if n.get("id") == node_id), None)
+            if target is None:
+                return None
+            old_region = target.get("region", "")
+            target["x"] = round(float(x), 4)
+            target["y"] = round(float(y), 4)
+            edges = record.setdefault("edges", [])
+            for e in edges:
+                if e.get("from") == node_id or e.get("to") == node_id:
+                    other_id = e.get("to") if e.get("from") == node_id else e.get("from")
+                    other = next((n for n in nodes if n.get("id") == other_id), None)
+                    if other is not None:
+                        d = ((target["x"] - other.get("x", 0.0)) ** 2
+                             + (target["y"] - other.get("y", 0.0)) ** 2) ** 0.5
+                        e["distance"] = round(max(d, 1.0), 2)
+            if region is not None and region != old_region:
+                target["region"] = region
+                for reg in record.get("regions") or []:
+                    ids = reg.get("node_ids")
+                    if not isinstance(ids, list):
+                        continue
+                    if reg.get("region_name") == old_region and node_id in ids:
+                        ids.remove(node_id)
+                    elif reg.get("region_name") == region and node_id not in ids:
+                        ids.append(node_id)
+            if reconnect_to_id and reconnect_to_id != node_id:
+                if not any({e.get("from"), e.get("to")} == {node_id, reconnect_to_id} for e in edges):
+                    anchor = next((n for n in nodes if n.get("id") == reconnect_to_id), None)
+                    d = 1.0
+                    if anchor is not None:
+                        d = ((target["x"] - anchor.get("x", 0.0)) ** 2
+                             + (target["y"] - anchor.get("y", 0.0)) ** 2) ** 0.5
+                    edges.append({"from": reconnect_to_id, "to": node_id,
+                                  "distance": round(max(d, 1.0), 2)})
+            return {"node_id": node_id, "x": target["x"], "y": target["y"],
+                    "region": target.get("region", "")}
+
+        return self._mutate_map_record(world_id, map_id, _mutate)
+
     def add_map_edge(self, world_id: str, map_id: str, from_id: str, to_id: str) -> dict | None:
         """Append an intra-map edge with the map's distance convention.
         Idempotent (an existing edge in either direction is returned as-is);

@@ -18,6 +18,7 @@ engine plumbing.
 import logging
 
 from wbworldgen.worldgen.generation.llm import json_retry_completion
+from wbworldgen.worldgen.services import resolve_worldgen_model
 from wbworldgen.worldgen.enrichment.context import (
     build_enrichment_context,
     postprocess_links,
@@ -92,7 +93,7 @@ Do NOT flag names for style, quality or taste. Output ONLY valid JSON:
             services.llm,
             messages=[{"role": "system", "content": system},
                       {"role": "user", "content": user_msg}],
-            model=services.llm.reader_model,
+            model=resolve_worldgen_model(services),
             temperature=0.3,
             inspector_ctx={"call_type": "world_build", "step": "enrich:review"},
             step_label=f"enrich:review:{rec.get('map_id', '')}",

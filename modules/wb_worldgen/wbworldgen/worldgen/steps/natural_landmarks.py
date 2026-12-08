@@ -19,11 +19,11 @@ places are related, and unrelated placement scatters them across the map:
 - ``part_of`` names another feature (or a group's settlement) this one belongs
   to. The engine then keeps them together instead of placing this feature
   independently.
-- ``relation`` says how: "adjacent" puts it on the map right beside its parent
-  (a shrine at the castle gates); "inside" makes it a room or space WITHIN the
-  parent — it will not appear on this map at all, but is guaranteed to exist
-  inside the parent when the parent is explored (a council office inside a
-  school, a vault inside a bank).
+- ``relation`` says how: "adjacent" puts it right beside its parent on the map
+  (a shrine at the castle gates, a school gym next to the school); "near" keeps
+  it close in the same district/area; "inside" makes it a space WITHIN the
+  parent — it is revealed when the parent is explored (a council office inside
+  a school, a vault inside a bank); "separate" treats it as standalone.
 """
 
 _GUIDANCE_TERRAIN = """
@@ -90,8 +90,8 @@ class NaturalLandmarksStep(Step):
             "relation": {
                 "type": "select",
                 "label": "Relation",
-                "options": ["adjacent", "inside"],
-                "description": "With part_of: 'adjacent' places it right beside its parent on the map; 'inside' makes it a room within the parent, revealed when the parent is explored.",
+                "options": ["adjacent", "near", "inside", "separate"],
+                "description": "With part_of: 'adjacent' puts it right beside its parent; 'near' keeps it close in the same district; 'inside' makes it a space within the parent; 'separate' keeps it standalone.",
                 "conditional": True,
             },
             "environment": {

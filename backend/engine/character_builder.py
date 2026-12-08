@@ -65,7 +65,7 @@ class CharacterBuilder:
 
         world_context = self._context_json(
             self._gather_context(context),
-            ["world_name", "premise", "genre", "regions"],
+            ["world_name", "premise", "genre", "regions", "locations"],
         )
 
         constraints = []
@@ -108,7 +108,7 @@ Respond with ONLY the name, nothing else. The name should be 2-3 words at most, 
 
         world_context = self._context_json(
             self._gather_context(context),
-            ["world_name", "premise", "genre", "regions", "factions"],
+            ["world_name", "premise", "genre", "regions", "factions", "locations"],
         )
 
         constraints = []
@@ -211,7 +211,7 @@ Write a rich third-person physical description that brings this character to lif
 
         world_context = self._context_json(
             self._gather_context(context),
-            ["world_name", "genre", "tone", "magic_level", "tech_era", "premise"],
+            ["world_name", "genre", "tone", "magic_level", "tech_era", "premise", "regions", "factions", "locations"],
         )
 
         traits = []

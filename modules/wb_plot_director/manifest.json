@@ -5,9 +5,10 @@
   "icon": "🎭",
   "description": "Observes how you play before stepping in, learns your tastes from what you actively pursue, maintains an elastic long-term story horizon (North Star, milestones, and foreshadowed seeds), and weaves genre-adaptive plot threads completely in the background. Visible in the sidebar and via /plot.",
   "dependencies": [],
+  "optional_dependencies": ["wb_worldgen"],
   "consumes": {
     "state": "*",
-    "module_data": ["wb_npc_system", "wb_core_rpg", "wb_time_tracker"],
+    "module_data": ["wb_npc_system", "wb_core_rpg", "wb_time_tracker", "wb_worldgen"],
     "module_configs": [],
     "world_data": true
   },

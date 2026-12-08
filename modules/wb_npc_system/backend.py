@@ -7,6 +7,7 @@ import urllib.parse
 import uuid
 from backend.engine import director_shared as _shared
 from backend.engine import jev_tasks
+from backend.engine import world_shared as _world_shared
 from backend.engine.jev import Decision, fallback_generate
 from backend.engine.narrative_voice import state_pronoun_grounding
 
@@ -386,7 +387,11 @@ def _filter_candidates(state: dict) -> list[dict]:
             npc_map = npc.get("location_map_id")
             if npc_map and map_id and npc_map != map_id:
                 continue
-            if npc.get("location_node_id") == node_id or npc.get("location_region") == region:
+            npc_node = npc.get("location_node_id")
+            if npc_node and node_id:
+                if npc_node == node_id:
+                    candidates.append(npc)
+            elif npc_node == node_id or npc.get("location_region") == region:
                 candidates.append(npc)
 
     return candidates
@@ -395,9 +400,21 @@ def _filter_candidates(state: dict) -> list[dict]:
 def _scene_summary(state: dict) -> str:
     history = state.get("history", [])
     recent = history[-5:] if len(history) > 5 else history
+    loc_info = _world_shared.current_location_info(state)
+    loc_name = loc_info.get("node_name") or state.get("player_location_node_id") or "unknown"
+    loc_reg = loc_info.get("region") or state.get("player_location_region") or "unknown"
+    loc_map = loc_info.get("map_label") or state.get("player_location_map_id") or ""
+    loc_crumb = " > ".join(
+        c.get("label", "") for c in (loc_info.get("breadcrumb") or []) if c.get("label")
+    )
+    loc_details = f"region={loc_reg}"
+    if loc_map:
+        loc_details += f", map={loc_map}"
+    if loc_crumb:
+        loc_details += f", scope={loc_crumb}"
 
     parts = [
-        f"Location: node={state.get('player_location_node_id', 'unknown')}, region={state.get('player_location_region', 'unknown')}",
+        f"Location: {loc_name} ({loc_details})",
         f"Player action: {state.get('input_text', '(system/game start)')}",
         f"Turn: {state.get('turn', 0)}",
         state_pronoun_grounding(state),
@@ -792,9 +809,12 @@ async def _present_npcs(state: dict, sdk) -> list[dict]:
         if location_tracked:
             node, region, npc_map = _npc_effective_location(npc, state)
             map_ok = not (npc_map and p_map and npc_map != p_map)
-            located_here = map_ok and (
-                (node and node == p_node) or (region and region == p_region)
-            )
+            if node and p_node:
+                located_here = map_ok and (node == p_node)
+            else:
+                located_here = map_ok and (
+                    (node and node == p_node) or (region and region == p_region)
+                )
             if located_here or _named_in_recent_story(npc, state):
                 present.append(npc)
         else:
@@ -1693,10 +1713,31 @@ async def _independent_travel_pass(state: dict, bank: dict, sdk) -> bool:
             if not motivated or not npc_map or not p_map:
                 continue
             if isinstance(world_data.get("maps"), dict):
-                # world_format 2: pick a connection out of the NPC's map
-                # (either direction when bidirectional), preferring one whose
-                # far side is the player's map. NPCs ignore requirements and
-                # travel turns -- they teleport through, as before.
+                # Prefer full shortest_path across multi-map hierarchies when possible.
+                cur_n = npc.get("location_node_id")
+                path = (_world_shared.shortest_path(world_data, npc_map, cur_n, p_node)
+                        if cur_n and p_node else None)
+                if path and path.get("segments"):
+                    first_seg = path["segments"][0]
+                    if first_seg.get("kind") == "connection":
+                        far_v = first_seg.get("to") or {}
+                        far_map, far_node = far_v.get("map_id"), far_v.get("node_id")
+                        if far_map and far_node:
+                            npc["location_map_id"] = far_map
+                            npc["location_node_id"] = far_node
+                            npc["location_region"] = None
+                            changed = True
+                            print(f"[NPC System] {npc['name']} ({npc['id']}) crosses into map {far_map}")
+                            continue
+                    elif first_seg.get("kind") == "route" and len(first_seg.get("nodes") or []) >= 2:
+                        step_idx = min(TRAVEL_HOP_BUDGET["very_far"], len(first_seg["nodes"]) - 1)
+                        new_node = first_seg["nodes"][step_idx]
+                        if new_node != cur_n:
+                            npc["location_node_id"] = new_node
+                            changed = True
+                            print(f"[NPC System] {npc['name']} ({npc['id']}) travels {cur_n}->{new_node} (tier=very_far)")
+                            continue
+                # world_format 2 fallback: pick a connection out of the NPC's map.
                 candidates = []
                 for c in world_data.get("connections", []):
                     near, far = c.get("from") or {}, c.get("to") or {}

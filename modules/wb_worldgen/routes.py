@@ -27,13 +27,17 @@ router = APIRouter()
 world_builder = None      # the module's WorldBuilder instance
 engine = None             # core EngineGraph (for .memory, .llm)
 session_manager = None    # core GameSessionManager
+chat_hub = None           # core ChatHub (WS broadcast on side-channel updates)
+_pick_start_fn = None
 
 
-def configure(*, builder, engine_ref, session_manager_ref):
-    global world_builder, engine, session_manager
+def configure(*, builder, engine_ref, session_manager_ref, chat_hub_ref=None, pick_start_fn=None):
+    global world_builder, engine, session_manager, chat_hub, _pick_start_fn
     world_builder = builder
     engine = engine_ref
     session_manager = session_manager_ref
+    chat_hub = chat_hub_ref
+    _pick_start_fn = pick_start_fn
 
 
 def _init_world_index_for_save(save_id: str):
@@ -353,8 +357,11 @@ class SessionExpandSiteRequest(BaseModel):
 @router.post("/api/world/session/expand-site")
 async def expand_site_in_session(request: SessionExpandSiteRequest):
     """Play-time manual trigger (the map's Explore button): expand a site in
-    the active save's world and sync it into the live session, the save's
-    world_data.json and the RAG world index."""
+    the active save's world (save-only, persist=False) and sync it into the
+    live session, the save's world_data.json, revealed_node_ids, swipe archive,
+    and the RAG world index."""
+    import inspect as _inspect
+
     world_id = session_manager.state.get("world_id")
     if not world_id:
         raise HTTPException(status_code=400, detail="No world-backed save is active.")
@@ -362,8 +369,19 @@ async def expand_site_in_session(request: SessionExpandSiteRequest):
     try:
         from wbworldgen.worldgen import mapspace as _ms
         map_id = (_ms.map_of_node(wd, request.node_id) if wd else None) or "root"
-        bundle = await world_builder.expand_node(world_id, map_id, request.node_id,
-                                                 level_type=request.level_type or None)
+        fn = world_builder.expand_node
+        sig = _inspect.signature(fn)
+        if "world_data" in sig.parameters and "persist" in sig.parameters:
+            bundle = await fn(
+                world_id, map_id, request.node_id,
+                level_type=request.level_type or None,
+                world_data=wd, persist=False,
+            )
+        else:
+            bundle = await fn(
+                world_id, map_id, request.node_id,
+                level_type=request.level_type or None,
+            )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
@@ -375,6 +393,27 @@ async def expand_site_in_session(request: SessionExpandSiteRequest):
         existing_ids = {c.get("id") for c in wd.setdefault("connections", [])}
         wd["connections"].extend(
             c for c in bundle.get("connections", []) if c.get("id") not in existing_ids)
+
+    # Reveal the expanded map's entrance node so the interior is immediately
+    # visible in fog-of-war views and jump-to buttons.
+    revealed = list(dict.fromkeys(session_manager.state.get("revealed_node_ids") or []))
+    entrance_id = None
+    for c in bundle.get("connections") or []:
+        if not isinstance(c, dict):
+            continue
+        to_end = c.get("to") or {}
+        if to_end.get("map_id") == record.get("map_id") and to_end.get("node_id"):
+            entrance_id = to_end["node_id"]
+            break
+    if not entrance_id:
+        nodes = record.get("nodes") or []
+        if nodes and isinstance(nodes[0], dict):
+            entrance_id = nodes[0].get("id")
+    if entrance_id and entrance_id not in revealed:
+        revealed.append(entrance_id)
+    session_manager.state["revealed_node_ids"] = revealed
+
+    if wd is not None:
         try:
             save_id = session_manager.state.get("active_save_id")
             if save_id:
@@ -382,8 +421,19 @@ async def expand_site_in_session(request: SessionExpandSiteRequest):
                 if world_dir.is_dir():
                     with open(world_dir / "world_data.json", "w", encoding="utf-8") as f:
                         json.dump(wd, f, indent=2)
+                sm_mgr = getattr(session_manager, "save_manager", None)
+                if sm_mgr is not None:
+                    sm_mgr.update_metadata(save_id, {"revealed_node_ids": revealed})
+                    swipe_manifest = sm_mgr.load_swipe_manifest(save_id)
+                    cur_turn = session_manager.state.get("turn", 0)
+                    if swipe_manifest and swipe_manifest.get("turn") == cur_turn:
+                        active_idx = swipe_manifest.get("active", 0)
+                        active_zip = sm_mgr._swipes_dir(save_id) / f"v{active_idx}.zip"
+                        if active_zip.exists():
+                            sm_mgr._zip_full_workspace(save_id, active_zip)
         except Exception:
             logger.exception("failed to persist world_data after map expansion")
+
     if engine is not None and engine.memory is not None and engine.memory.has_world_index():
         from wbworldgen.worldgen.expansion.maps_expand import map_world_entries
         entries = map_world_entries(record, bundle.get("connections"),
@@ -393,11 +443,21 @@ async def expand_site_in_session(request: SessionExpandSiteRequest):
                 await engine.memory.embed_world_entries(entries, engine.llm)
             except Exception:
                 logger.exception("failed to embed child map entries")
-    return {"world_id": world_id, "node_id": request.node_id, **bundle}
+
+    if chat_hub is not None:
+        try:
+            if hasattr(chat_hub, "turn_running") and not chat_hub.turn_running():
+                await chat_hub.send({"type": "done", "state": dict(session_manager.state)})
+        except Exception:
+            logger.debug("WS broadcast after expand-site skipped", exc_info=True)
+
+    return {"world_id": world_id, "node_id": request.node_id,
+            "revealed_node_ids": revealed, **bundle}
 
 
 class PickStartRequest(BaseModel):
     preference: Optional[str] = ""
+    fresh: bool = False
 
 
 @router.get("/api/world/{world_id}/start-locations")
@@ -413,7 +473,18 @@ async def get_start_locations(world_id: str):
 async def pick_start_location(world_id: str, request: PickStartRequest = None):
     try:
         preference = request.preference if request else ""
-        location = await world_builder.llm_pick_start_location(world_id, preference, engine.llm)
+        fresh = bool(request.fresh) if request else False
+        if _pick_start_fn is not None:
+            location = await _pick_start_fn(world_id, preference, engine.llm, fresh=fresh)
+        else:
+            import inspect as _inspect
+            fn = world_builder.llm_pick_start_location
+            if "persist" in _inspect.signature(fn).parameters:
+                location = await fn(world_id, preference, engine.llm, persist=False)
+            else:
+                location = await fn(world_id, preference, engine.llm)
+            if isinstance(location, dict):
+                location = {k: v for k, v in location.items() if k != "_draft_world_data"}
         if not location:
             raise HTTPException(status_code=404, detail="No start locations found for this world.")
         return {"world_id": world_id, "location": location}

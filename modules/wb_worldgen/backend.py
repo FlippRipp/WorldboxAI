@@ -20,8 +20,13 @@ We put the module directory on sys.path so both packages import as
 self-contained, independent of the core shim.
 """
 
+import asyncio
+import copy
+import inspect
 import os
+import re
 import sys
+import time
 
 _MOD_DIR = os.path.abspath(os.path.dirname(__file__))
 if _MOD_DIR not in sys.path:
@@ -58,6 +63,7 @@ _backfill = {
     "failed": set(),    # ids that exhausted retries this session
     "futures": {},      # node_id -> Future resolved when its detail is synced
     "disabled": False,  # set when the world template dir is gone
+    "save_id": None,    # save_id owning the active backfill queue
 }
 _site_tasks: dict = {}
 
@@ -92,6 +98,7 @@ def _build_world_character_context(context: dict) -> dict:
         rules = compiled.get("rules", {})
         lore = compiled.get("lore", {})
         regions_data = compiled.get("regions", {})
+        locations = _rt_worldspace.load_world_shared().all_named_nodes(compiled)
         return {
             "world_name": lore.get("world_name", ""),
             "premise": lore.get("premise", ""),
@@ -101,10 +108,112 @@ def _build_world_character_context(context: dict) -> dict:
             "tech_era": rules.get("tech_era", ""),
             "regions": [r.get("name") for r in regions_data.get("regions", [])],
             "factions": regions_data.get("factions", []),
+            "locations": [
+                {
+                    "name": loc["name"],
+                    "type": loc.get("kind") or loc.get("type") or "location",
+                    "region": loc.get("region", ""),
+                    "description": loc.get("label_description") or loc.get("description") or "",
+                }
+                for loc in locations
+            ],
         }
     except Exception as e:
         print(f"[wb_worldgen] Failed to load world '{world_id}' for character context: {e}")
         return {}
+
+
+_START_DRAFT_TTL_SEC = 1800.0
+_START_RESULT_TTL_SEC = 60.0
+_MAX_PENDING_DRAFTS = 64
+_pending_start_drafts: dict[tuple[str, str], tuple[float, dict, dict]] = {}
+_pick_start_inflight: dict[tuple[str, str], asyncio.Task] = {}
+_pick_start_recent: dict[tuple[str, str], tuple[float, dict]] = {}
+
+
+def _norm_pref_key(preference: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(preference or "").lower()))
+
+
+def _prune_start_caches(now: float):
+    expired_drafts = [k for k, (ts, _, _) in _pending_start_drafts.items() if now - ts > _START_DRAFT_TTL_SEC]
+    for k in expired_drafts:
+        _pending_start_drafts.pop(k, None)
+    while len(_pending_start_drafts) > _MAX_PENDING_DRAFTS:
+        oldest = next(iter(_pending_start_drafts))
+        _pending_start_drafts.pop(oldest, None)
+    expired_recent = [k for k, (ts, _) in _pick_start_recent.items() if now - ts > _START_RESULT_TTL_SEC]
+    for k in expired_recent:
+        _pick_start_recent.pop(k, None)
+
+
+def stash_pending_start(world_id: str, location: dict | None, draft_world_data: dict | None):
+    if not world_id or not isinstance(location, dict) or not location.get("node_id") or draft_world_data is None:
+        return
+    now = time.monotonic()
+    _prune_start_caches(now)
+    clean_loc = {k: v for k, v in location.items() if k != "_draft_world_data"}
+    _pending_start_drafts[(world_id, str(location["node_id"]))] = (
+        now,
+        copy.deepcopy(clean_loc),
+        copy.deepcopy(draft_world_data),
+    )
+
+
+def get_pending_start(world_id: str, node_id: str) -> tuple[dict, dict] | None:
+    if not world_id or not node_id:
+        return None
+    now = time.monotonic()
+    _prune_start_caches(now)
+    hit = _pending_start_drafts.get((world_id, str(node_id)))
+    if not hit:
+        return None
+    _, loc, draft = hit
+    return copy.deepcopy(loc), copy.deepcopy(draft)
+
+
+async def pick_start_cached(world_id: str, preference: str, llm, *, fresh: bool = False) -> dict | None:
+    """Save-only start-location pick with in-flight deduplication and short TTL cache."""
+    if world_builder is None:
+        return None
+    pref = (preference or "").strip()
+    norm_key = _norm_pref_key(pref)
+    cache_key = (world_id, norm_key)
+    use_recent = bool(pref) and norm_key != "random" and not fresh
+    now = time.monotonic()
+    _prune_start_caches(now)
+    if use_recent and cache_key in _pick_start_recent:
+        return copy.deepcopy(_pick_start_recent[cache_key][1])
+
+    inflight = _pick_start_inflight.get(cache_key)
+    if inflight is not None and not inflight.done():
+        loc = await asyncio.shield(inflight)
+        return copy.deepcopy(loc)
+
+    async def _run():
+        fn = world_builder.llm_pick_start_location
+        params = inspect.signature(fn).parameters
+        if "persist" in params:
+            picked = await fn(world_id, pref, llm, persist=False)
+        else:
+            picked = await fn(world_id, pref, llm)
+        if isinstance(picked, dict):
+            draft = picked.pop("_draft_world_data", None)
+            if draft is not None:
+                stash_pending_start(world_id, picked, draft)
+        return picked
+
+    task = asyncio.create_task(_run())
+    _pick_start_inflight[cache_key] = task
+    try:
+        loc = await asyncio.shield(task)
+    finally:
+        if _pick_start_inflight.get(cache_key) is task:
+            _pick_start_inflight.pop(cache_key, None)
+
+    if use_recent and isinstance(loc, dict):
+        _pick_start_recent[cache_key] = (time.monotonic(), copy.deepcopy(loc))
+    return copy.deepcopy(loc)
 
 
 async def create_world_story_source(*, save_id, source_id, start_preference, session_manager, engine, start_location_node_id=None, scenario=None, character_module_data=None, character_data=None) -> dict:
@@ -125,25 +234,38 @@ async def create_world_story_source(*, save_id, source_id, start_preference, ses
     from wbworldgen.worldgen.prompts import scenario_start_brief
 
     world_id = source_id
-    world_state = world_builder.load_world(world_id)
-    compiled = world_builder.compile_world(world_state)
+    pending = get_pending_start(world_id, start_location_node_id) if start_location_node_id else None
+    if pending is not None:
+        start_location, compiled = pending
+    else:
+        world_state = world_builder.load_world(world_id)
+        compiled = world_builder.compile_world(world_state)
+        start_location = None
+        if start_location_node_id:
+            # An explicit pick may point anywhere in the map hierarchy (the
+            # start-screen LLM pick can descend into interiors), so resolve it
+            # against every map, not just the type-filtered candidate list.
+            start_location = world_builder.find_start_location(world_id, start_location_node_id)
 
-    start_location = None
-    if start_location_node_id:
-        # An explicit pick may point anywhere in the map hierarchy (the
-        # start-screen LLM pick can descend into interiors), so resolve it
-        # against every map, not just the type-filtered candidate list.
-        start_location = world_builder.find_start_location(world_id, start_location_node_id)
     if start_location is None:
         pick_request = (start_preference or "").strip() or (scenario_start_brief(scenario) if scenario else "")
         if pick_request:
-            start_location = await world_builder.llm_pick_start_location(world_id, pick_request, engine.llm)
-            if start_location and (start_location.get("generated")
-                                   or start_location.get("world_modified")):
-                # The pick authored a brand-new start location or expanded an
-                # interior — recompile so the save's world_data carries it.
-                world_state = world_builder.load_world(world_id)
-                compiled = world_builder.compile_world(world_state)
+            fn = world_builder.llm_pick_start_location
+            params = inspect.signature(fn).parameters
+            if "world_data" in params and "persist" in params:
+                start_location = await fn(
+                    world_id, pick_request, engine.llm,
+                    world_data=compiled, persist=False,
+                )
+            else:
+                start_location = await fn(world_id, pick_request, engine.llm)
+            if isinstance(start_location, dict):
+                draft = start_location.pop("_draft_world_data", None)
+                if draft is not None:
+                    compiled = draft
+                elif (start_location.get("generated") or start_location.get("world_modified")):
+                    world_state = world_builder.load_world(world_id)
+                    compiled = world_builder.compile_world(world_state)
     if start_location is None:
         locations = world_builder.get_start_locations(world_id)
         start_location = _random.choice(locations) if locations else None
@@ -224,6 +346,14 @@ def set_services(services: dict):
     if settings is not None:
         world_builder.set_settings(settings)
         try:
+            settings.register(
+                "world.generation_ai_model", "select", "smartest",
+                label="World Generation AI Model",
+                category="World Building",
+                description="Which configured AI model tier builds, enriches, and expands worlds and start locations ('smartest' = Storyteller model, 'balanced' = Reader model, 'fastest' = Module Fast model).",
+                is_global=True,
+                options=["smartest", "balanced", "fastest"],
+            )
             settings.register(
                 "world.enrichment_concurrency", "slider", 3,
                 label="Enrichment Concurrency",
@@ -312,6 +442,8 @@ def set_services(services: dict):
         builder=world_builder,
         engine_ref=engine,
         session_manager_ref=services["session_manager"],
+        chat_hub_ref=services.get("chat_hub"),
+        pick_start_fn=pick_start_cached,
     )
 
     # Contribute world context to character generation.
@@ -543,6 +675,15 @@ async def _evaluate_travel_intent(state: dict, sdk=None) -> dict:
 
 async def on_mutate_state(mutation: dict, state: dict, sdk) -> dict:
     return await _rt_travel.on_mutate_state(_HOST, mutation, state, sdk)
+
+
+async def on_turn_stopped(state: dict, sdk, reason: str = "completed") -> None:
+    """Kick non-blocking destination & itinerary prep right after a turn
+    stops (especially after travel starts/progresses) so upcoming nodes and
+    interiors are ready asynchronously before the player reaches them."""
+    if not state.get("world_data"):
+        return
+    _rt_backfill.kick_background_detail(_HOST, state)
 
 
 def get_router():

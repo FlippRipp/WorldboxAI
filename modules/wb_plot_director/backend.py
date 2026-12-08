@@ -265,6 +265,7 @@ def _empty_thread() -> dict:
         "closed_turn": 0,
         "created_minutes": 0,
         "closed_minutes": 0,
+        "location_node_id": "",
     }
 
 
@@ -982,7 +983,7 @@ CHALLENGE DIFFICULTY:
 {_storylines_block(state)}{_character_roster(state)}{_character_sheet_block(state)}{_history_block(data_with_notes, state)}{_directive("thread_generation", state.get("module_instructions"))}{different}{critique_block}{pivot_block}{defer_block}
 
 Respond with ONLY valid JSON:
-{{"title": "3-6 words", "mode": "spectacle|intrigue|character|variety", "hook": "how it surfaces in the story right now, one sentence", "challenge": "what stands in the way right now -- the opposition or situational tension itself, one sentence, never what the player should do about it", "stakes": "what is at risk or what could be gained, one sentence", "appeal": "which player preference this serves, a few words", "scene_mode": "withhold|hook_only|active", "pacing_note": "1 short sentence if scene_mode is withhold, else empty", "gm_notes": "your updated working GM notes and backstage thoughts (optional)"}}"""
+{{"title": "3-6 words", "mode": "spectacle|intrigue|character|variety", "hook": "how it surfaces in the story right now, one sentence", "challenge": "what stands in the way right now -- the opposition or situational tension itself, one sentence, never what the player should do about it", "stakes": "what is at risk or what could be gained, one sentence", "appeal": "which player preference this serves, a few words", "scene_mode": "withhold|hook_only|active", "pacing_note": "1 short sentence if scene_mode is withhold, else empty", "location_node_id": "optional node_id or place name from world geography if tied to a specific place, else empty", "gm_notes": "your updated working GM notes and backstage thoughts (optional)"}}"""
 
     model_pref = config.get("thread_ai_model", "smartest")
     raw = await _llm_generate(sdk, prompt, model_preference=model_pref)
@@ -1020,6 +1021,14 @@ Respond with ONLY valid JSON:
         return {"gen_attempts": attempts, "status": status}
 
     cur_minutes = _current_minutes(state)
+    raw_loc = str(parsed.get("location_node_id") or "").strip() if isinstance(parsed, dict) else ""
+    resolved_loc = ""
+    if raw_loc:
+        from backend.engine import world_shared as _world_shared
+        _, loc_nid = _world_shared.resolve_node_reference(
+            state.get("world_data"), raw_loc,
+            preferred_map_id=state.get("player_location_map_id"))
+        resolved_loc = loc_nid or raw_loc
     print(f"[Plot Director] Turn {turn}: new thread ready -- {title}")
     ret = {
         "gen_attempts": 0,
@@ -1041,6 +1050,7 @@ Respond with ONLY valid JSON:
             status="active",
             created_turn=turn,
             created_minutes=cur_minutes if cur_minutes is not None else 0,
+            location_node_id=resolved_loc,
         ),
     }
     if gm_notes:

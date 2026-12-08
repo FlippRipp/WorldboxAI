@@ -33,6 +33,12 @@ async def add_node(ctx, map_id: str, near_node_id: str, name: str = None,
                        edges_to=edges_to)
 
 
+async def move_node(ctx, map_id: str, node_id: str, near_node_id: str,
+                    reconnect: bool = True) -> dict:
+    return _translated(surgery.move_node, ctx, map_id=map_id, node_id=node_id,
+                       near_node_id=near_node_id, reconnect=reconnect)
+
+
 async def remove_node(ctx, node_id: str) -> dict:
     return _translated(surgery.remove_node, ctx, node_id=node_id)
 
@@ -106,6 +112,28 @@ register_tool(ToolSpec(
         "edges_to": {"type": "list", "item_type": "string",
                      "description": "Node ids on the same map to edge to "
                                     "(default: the anchor)."},
+    },
+))
+
+register_tool(ToolSpec(
+    id="move_node",
+    label="Move a node",
+    description=(
+        "Reposition an existing node right beside near_node_id on the same map "
+        "(inheriting its region and optionally adding an edge) without regenerating "
+        "the whole map."
+    ),
+    invoke=move_node,
+    mutates=True,
+    params={
+        "map_id": {"type": "string", "required": True,
+                   "description": "The map containing both nodes."},
+        "node_id": {"type": "string", "required": True,
+                    "description": "Node to reposition."},
+        "near_node_id": {"type": "string", "required": True,
+                         "description": "Anchor node to move beside."},
+        "reconnect": {"type": "boolean",
+                      "description": "Add an edge to near_node_id if none exists (default true)."},
     },
 ))
 

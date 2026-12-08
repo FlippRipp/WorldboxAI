@@ -47,7 +47,7 @@ _KEYWORD_RULES = {
     # mountains / high ground
     r"mountain|peak|highland|alpine|crag|summit|ridge|cliff": {
         "channels": ["high", "rock"]},
-    r"volcan|obsidian|lava|ash": {"channels": ["rock", "high"]},
+    r"volcan\w*|obsidian|lava|ash": {"channels": ["rock", "high"]},
     # cold
     r"snow|glacier|ice|frozen|frost|arctic|polar|frigid": {
         "biomes": [_bm.ICE, _bm.TUNDRA], "channels": ["snow", "cold"]},
@@ -55,7 +55,7 @@ _KEYWORD_RULES = {
     # coast / water
     r"coast|shore|sea|ocean|beach|port|harbor|harbour|maritime|tidal": {
         "channels": ["coast"]},
-    r"river|riverine|delta|estuar": {"channels": ["fresh"]},
+    r"river|riverine|delta|estuar\w*": {"channels": ["fresh"]},
     r"lake|lakes|lacustrine": {"channels": ["fresh"]},
     r"swamp|marsh|bog|fen|wetland|mire|mangrove": {"channels": ["fresh", "low"]},
     # open land
@@ -122,7 +122,7 @@ def region_affinity_field(region: dict, layers: dict, fields: dict,
     acc = np.zeros((res, res), dtype=np.float64)
     matched = False
     for pattern, rule in _KEYWORD_RULES.items():
-        if not re.search(pattern, text):
+        if not re.search(rf"\b(?:{pattern})\b", text):
             continue
         matched = True
         for bid in rule.get("biomes", []):

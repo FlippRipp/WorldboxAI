@@ -40,10 +40,14 @@ const REGION_STROKE_COLORS = [
 ];
 
 function getImportanceRadius(imp, scale) {
+  const rawImp = Number(imp);
+  const safeImp = Number.isFinite(rawImp) ? Math.max(1, Math.min(10, rawImp)) : 1;
+  const rawScale = Number(scale);
+  const safeScale = Number.isFinite(rawScale) ? rawScale : 1;
   const base = 3;
   const maxExtra = 9;
-  const frac = (imp - 1) / 9;
-  return (base + frac * maxExtra) * scale;
+  const frac = (safeImp - 1) / 9;
+  return (base + frac * maxExtra) * safeScale;
 }
 
 export function renderDescriptionWithLinks(text) {
@@ -134,7 +138,7 @@ function lodFadeIn(logZoom, threshold, band = LOD_FADE_BAND) {
   return (logZoom - (threshold - band)) / band;
 }
 
-export default function MapRenderer({ nodes, edges, regions, config, layers, connections, activeLayerId, onLayerChange, mapsById, activeMapId, onMapChange, rootMapId, playerMapId, fogOfWar, navigateToLayer, focusNodeId, worldId, roads, playerTravel, onNodeSelect }) {
+export default function MapRenderer({ nodes, edges, regions, config, layers, connections, activeLayerId, onLayerChange, mapsById, activeMapId, onMapChange, rootMapId, playerMapId, fogOfWar, navigateToLayer, focusNodeId, worldId, roads, playerTravel, onNodeSelect, onHeadHere }) {
   const [hoveredNode, setHoveredNode] = useState(null);
   const [hoveredRegion, setHoveredRegion] = useState(null);
   const [selectedNode, _setSelectedNode] = useState(null);
@@ -409,36 +413,40 @@ export default function MapRenderer({ nodes, edges, regions, config, layers, con
     || !!node.interlayer_connection_id,
   [connViewsByNode]);
 
-  // Cross-map affordance for a node: prefer the v2 connections array; fall
-  // back to the legacy interlayer_connection_id lookup.
-  const getNodeConnection = useCallback((node) => {
+  // Cross-map affordance for a node: collect all v2 connections; fall back to legacy link.
+  const getNodeConnections = useCallback((node) => {
+    if (!node) return [];
     const views = connViewsByNode[node.id];
     if (views && views.length) {
-      const v = views[0];
-      return {
+      return views.map((v) => ({
         connection: v.connection,
         pairedNodeId: v.far.node_id,
         targetMapId: v.far.map_id,
         kind: v.connection.kind,
         name: v.connection.name,
-      };
+      }));
     }
     if (node.interlayer_connection_id) {
       const lc = legacyConnById[node.interlayer_connection_id];
       if (lc) {
         const pairedId = node.id === lc.from_node_id ? lc.to_node_id : lc.from_node_id;
         const targetMapId = node.id === lc.from_node_id ? lc.to_layer_id : lc.from_layer_id;
-        return {
+        return [{
           connection: lc,
           pairedNodeId: pairedId,
           targetMapId,
           kind: lc.connection_type,
           name: lc.name,
-        };
+        }];
       }
     }
-    return null;
+    return [];
   }, [connViewsByNode, legacyConnById]);
+
+  const getNodeConnection = useCallback(
+    (node) => getNodeConnections(node)[0] || null,
+    [getNodeConnections],
+  );
 
   // Map switching: new-style onMapChange(mapId, nodeId?) wins; the old
   // navigateToLayer / onLayerChange props keep working as aliases.
@@ -542,7 +550,7 @@ export default function MapRenderer({ nodes, edges, regions, config, layers, con
   // This must run (and be declared) before the focus-node effect below so a
   // simultaneous layer-change + focus-node jump doesn't get clobbered back
   // to the default view after the zoom is applied.
-  const mapIdentityKey = `${activeMap?.map_id || 'single'}:${activeNodes.length}`;
+  const mapIdentityKey = `${activeMap?.map_id || 'single'}:${activeNodes.length}:${activeNodes[0]?.id || ''}:${activeNodes[activeNodes.length - 1]?.id || ''}`;
   const prevMapIdentityRef = useRef(null);
   // Once-per-node guard for the focus effect below. Cleared on map change:
   // after navigating away and back, re-focusing the same node id is a real
@@ -935,7 +943,9 @@ export default function MapRenderer({ nodes, edges, regions, config, layers, con
     >
       <div className="flex items-center justify-between px-3 py-2 border-b border-gray-700 bg-gray-900/80">
         <span className="text-xs text-gray-400">
-          {activeNodes.length} nodes &middot; {activeRoads?.length || 0} routes &middot; {activeRegions?.length || 0} regions
+          {fogEnabled
+            ? `${activeNodes.filter((n) => effectiveRevealedIds.has(n.id)).length} known`
+            : `${activeNodes.length} nodes \u00B7 ${activeRoads?.length || 0} routes \u00B7 ${activeRegions?.length || 0} regions`}
         </span>
         <div className="flex items-center gap-2">
           {canCenterOnPlayer && (
@@ -1209,6 +1219,66 @@ export default function MapRenderer({ nodes, edges, regions, config, layers, con
             );
           })}
 
+          {/* Fallback edges for maps without precomputed road polylines */}
+          {(() => {
+            const rawEdges = (hasMaps ? activeMap?.edges : edges) || [];
+            if (!rawEdges.length) return null;
+            const covered = new Set();
+            roadViews.forEach((rv) => {
+              if (!rv?.road) return;
+              covered.add(`${rv.road.from}|${rv.road.to}`);
+              covered.add(`${rv.road.to}|${rv.road.from}`);
+            });
+            return rawEdges.map((e, i) => {
+              if (!e?.from || !e?.to) return null;
+              if (covered.has(`${e.from}|${e.to}`)) return null;
+              const nA = activeNodeById[e.from];
+              const nB = activeNodeById[e.to];
+              if (!nA || !nB) return null;
+              const vis = edgeVisibility(e.from, e.to);
+              if (!vis) return null;
+              const isSea = e.kind === 'sea' || e.kind === 'sea_lane' || e.tier === 'sea';
+              return (
+                <line
+                  key={`fbedge-${i}`}
+                  x1={sx(nA.x)}
+                  y1={sy(nA.y)}
+                  x2={sx(nB.x)}
+                  y2={sy(nB.y)}
+                  opacity={vis}
+                  stroke={isSea ? 'rgba(56,189,248,0.55)' : 'rgba(148,163,184,0.35)'}
+                  strokeWidth={isSea ? 1.1 : 0.9}
+                  strokeDasharray={isSea ? '4 3' : undefined}
+                  pointerEvents="none"
+                />
+              );
+            });
+          })()}
+
+          {/* Active journey route polyline on current map */}
+          {(() => {
+            const rIds = playerTravel?.routeNodes;
+            if (!Array.isArray(rIds) || rIds.length < 2) return null;
+            const pts = rIds
+              .map((nid) => activeNodeById[nid])
+              .filter(Boolean)
+              .map((n) => `${sx(n.x)},${sy(n.y)}`);
+            if (pts.length < 2) return null;
+            return (
+              <polyline
+                points={pts.join(' ')}
+                fill="none"
+                stroke="#f59e0b"
+                strokeWidth={1.8}
+                strokeOpacity={0.85}
+                strokeDasharray="4 3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                pointerEvents="none"
+              />
+            );
+          })()}
+
           {/* Roads: terrain-following least-cost paths between settlements */}
           {roadViews.map((rv, i) => {
             if (!rv || ['path', 'street', 'avenue', 'lane'].includes(rv.road.tier)) return null;
@@ -1431,7 +1501,12 @@ export default function MapRenderer({ nodes, edges, regions, config, layers, con
               <span className="text-gray-500 ml-auto">
                 {(() => {
                   const reg = activeRegions.find((r) => r.region_name === hoveredRegion);
-                  return reg ? `${reg.node_ids?.length || 0} nodes` : '';
+                  if (!reg) return '';
+                  if (fogEnabled) {
+                    const knownInReg = (reg.node_ids || []).filter((id) => effectiveRevealedIds.has(id)).length;
+                    return `${knownInReg} known`;
+                  }
+                  return `${reg.node_ids?.length || 0} nodes`;
                 })()}
               </span>
             </div>
@@ -1478,36 +1553,62 @@ export default function MapRenderer({ nodes, edges, regions, config, layers, con
                   {renderDescriptionWithLinks(selectedNode.description)}
                 </p>
               )}
-              {/* Connection link info */}
+              {onHeadHere && selectedNode.name && selectedNode.id !== fogOfWar?.playerNodeId
+                && (isNodeRevealed(selectedNode.id) || isNodeFringe(selectedNode)) && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onHeadHere(selectedNode);
+                    }}
+                    className="px-2.5 py-1 bg-amber-600/80 hover:bg-amber-500 text-xs font-medium text-gray-950 rounded transition-colors"
+                  >
+                    Head here
+                  </button>
+                </div>
+              )}
+              {/* Connection links info (supports multiple cross-map connections per node) */}
               {infoExpanded && isNodeRevealed(selectedNode.id) && isConnectionNode(selectedNode) && (() => {
-                const conn = getNodeConnection(selectedNode);
-                if (!conn) return null;
-                const pairedNode = (Array.isArray(activeNodes) ? activeNodes : []).find((n) => n.id === conn.pairedNodeId);
-                const pairedName = pairedNode?.name || conn.name || conn.pairedNodeId;
-                const targetLabel = normalized?.mapsById?.[conn.targetMapId]?.label || conn.targetMapId;
-                const isPairedRevealed = fogEnabled ? isNodeRevealed(conn.pairedNodeId) : true;
+                const conns = getNodeConnections(selectedNode).filter(
+                  (c) => !(fogEnabled && c.connection?.hidden),
+                );
+                if (!conns.length) return null;
                 return (
-                  <div className="flex items-center gap-2 mt-1 pt-1 border-t border-gray-700/50">
-                    <span className="text-[10px] text-purple-400 font-medium">
-                      Connects to: {targetLabel}
-                    </span>
-                    <span className="text-xs text-gray-500">
-                      — {pairedName} ({conn.kind})
-                    </span>
-                    {!isPairedRevealed && (
-                      <span className="text-[10px] text-gray-600 italic">unrevealed</span>
-                    )}
-                    {canNavigate && isPairedRevealed && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          changeMap(conn.targetMapId, conn.pairedNodeId);
-                        }}
-                        className="text-[9px] text-purple-400 hover:text-purple-300 underline ml-1"
-                      >
-                        jump to
-                      </button>
-                    )}
+                  <div className="space-y-1 mt-1 pt-1 border-t border-gray-700/50">
+                    {conns.map((conn, idx) => {
+                      const targetNodes = normalized?.mapsById?.[conn.targetMapId]?.nodes || activeNodes;
+                      const pairedNode = (Array.isArray(targetNodes) ? targetNodes : []).find(
+                        (n) => n.id === conn.pairedNodeId,
+                      );
+                      const pairedName = pairedNode?.name || conn.name || conn.pairedNodeId;
+                      const targetLabel = normalized?.mapsById?.[conn.targetMapId]?.label || conn.targetMapId;
+                      const isPairedRevealed = fogEnabled ? isNodeRevealed(conn.pairedNodeId) : true;
+                      return (
+                        <div key={`${conn.targetMapId}-${conn.pairedNodeId}-${idx}`} className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[10px] text-purple-400 font-medium">
+                            Connects to: {targetLabel}
+                          </span>
+                          <span className="text-xs text-gray-500">
+                            — {pairedName} ({conn.kind})
+                          </span>
+                          {!isPairedRevealed && (
+                            <span className="text-[10px] text-gray-600 italic">unrevealed</span>
+                          )}
+                          {canNavigate && isPairedRevealed && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                changeMap(conn.targetMapId, conn.pairedNodeId);
+                              }}
+                              className="text-[9px] text-purple-400 hover:text-purple-300 underline ml-1"
+                            >
+                              jump to
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 );
               })()}

@@ -284,14 +284,27 @@ async def screen(sdk, state, questions, module, step):
 
 def npc_context(state, candidates, *, player_action):
     """The caller selects its phase's action; an empty Continue stays empty."""
-    return {"recent_story": list(state.get("history", []))[-5:],
-            "player_action": player_action,
-            "narrative_voice": state_pronoun_grounding(state),
-            "characters": candidates, "turn": state.get("turn", 0),
-            "location": {k: v for k, v in state.items() if k.startswith("player_location")},
-            "story_threads": state.get("module_data", {}).get(NPC, {}).get("story_threads", []),
-            "plot_direction": state.get("module_data", {}).get("wb_plot_director", {}),
-            "instructions": state.get("module_instructions", {})}
+    from backend.engine import world_shared as _world_shared
+    loc = {k: v for k, v in state.items() if k.startswith("player_location")}
+    loc_info = _world_shared.current_location_info(state)
+    if loc_info:
+        for k in ("node_name", "map_label", "region"):
+            if loc_info.get(k):
+                loc[k] = loc_info[k]
+    ctx = {
+        "recent_story": list(state.get("history", []))[-5:],
+        "player_action": player_action,
+        "narrative_voice": state_pronoun_grounding(state),
+        "characters": candidates, "turn": state.get("turn", 0),
+        "location": loc,
+        "story_threads": state.get("module_data", {}).get(NPC, {}).get("story_threads", []),
+        "plot_direction": state.get("module_data", {}).get("wb_plot_director", {}),
+        "instructions": state.get("module_instructions", {}),
+    }
+    world_summary = _world_shared.world_summary_for_jev(state)
+    if world_summary:
+        ctx["world_context"] = world_summary
+    return ctx
 
 
 async def npc_ids(sdk, state, candidates, kind):

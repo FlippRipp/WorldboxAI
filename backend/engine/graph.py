@@ -17,6 +17,7 @@ from backend.engine.narrative_voice import (
 )
 from backend.engine.settings_registry import SettingsRegistry
 from backend.engine.provider_manager import ProviderManager
+from backend.engine import world_shared as _world_shared
 from copy import deepcopy
 import asyncio
 import inspect
@@ -133,7 +134,7 @@ class EngineGraph:
             is_global=True,
         )
         self.settings.register(
-            "world.rag_limit", "slider", 2,
+            "world.rag_limit", "slider", 5,
             label="World RAG Limit",
             category="World Building",
             description="Max number of world + lorebook knowledge entries to retrieve per turn",
@@ -227,6 +228,10 @@ class EngineGraph:
         deps = {}
         for mod_id, mod_data in modules.items():
             deps[mod_id] = set(mod_data["manifest"].get("dependencies", []))
+        for mod_id, mod_data in modules.items():
+            for opt_dep in mod_data["manifest"].get("optional_dependencies", []):
+                if opt_dep in modules and opt_dep != mod_id and mod_id not in deps.get(opt_dep, ()):
+                    deps[mod_id].add(opt_dep)
 
         levels = []
         remaining = set(deps.keys())
@@ -322,6 +327,16 @@ class EngineGraph:
 
                 if collect:
                     collect(mod_id, mod_data, result, produces)
+
+                for wkey in (
+                    "player_location_node_id",
+                    "player_location_region",
+                    "player_location_map_id",
+                    "revealed_node_ids",
+                    "world_data",
+                ):
+                    if wkey in result:
+                        accumulated_state[wkey] = result[wkey]
 
         return accumulated_state
 
@@ -924,9 +939,11 @@ class EngineGraph:
 
                 # Build a location-enriched query so vague inputs (e.g. "I look around")
                 # still surface entries relevant to the player's current position.
+                loc_info = _world_shared.current_location_info(state)
                 location_hints = " ".join(filter(None, [
-                    state.get("player_location_region", ""),
-                    state.get("player_location_map_id", ""),
+                    loc_info.get("node_name", ""),
+                    loc_info.get("map_label", ""),
+                    loc_info.get("region", "") or state.get("player_location_region", ""),
                 ]))
 
                 embed_calls = [self.llm.get_embedding(input_text,
@@ -941,7 +958,14 @@ class EngineGraph:
                 query_vector = vectors[0]
                 world_query_vector = vectors[1] if len(vectors) > 1 else query_vector
 
-                memories = self.memory.search_memories(query_vector, turn, limit=rag_limit)
+                search_mem_params = inspect.signature(self.memory.search_memories).parameters
+                if "current_node_id" in search_mem_params:
+                    memories = self.memory.search_memories(
+                        query_vector, turn, limit=rag_limit,
+                        current_node_id=state.get("player_location_node_id") or "",
+                    )
+                else:
+                    memories = self.memory.search_memories(query_vector, turn, limit=rag_limit)
                 if memories:
                     memory_block = "<rag_memories>\n"
                     for m in memories:
@@ -951,7 +975,26 @@ class EngineGraph:
                     blocks.append(memory_block)
 
                 if want_world:
-                    for we in self.memory.search_world(world_query_vector, limit=world_rag_limit):
+                    allowed_node_ids = None
+                    wd = state.get("world_data")
+                    if isinstance(wd, dict) and _world_shared.maps_by_id(wd):
+                        visited, known, rumored = _world_shared.knowledge_sets(state)
+                        allowed_node_ids = visited | known | set(rumored.keys())
+                        cur_mid = _world_shared.player_map_id(state)
+                        cur_nid = state.get("player_location_node_id")
+                        if cur_mid and cur_nid:
+                            for nb in _world_shared.neighbors_of(wd, cur_mid, cur_nid):
+                                if nb.get("name") and nb.get("id"):
+                                    allowed_node_ids.add(nb["id"])
+                    search_world_params = inspect.signature(self.memory.search_world).parameters
+                    if allowed_node_ids is not None and "allowed_node_ids" in search_world_params:
+                        world_hits = self.memory.search_world(
+                            world_query_vector, limit=world_rag_limit,
+                            allowed_node_ids=allowed_node_ids,
+                        )
+                    else:
+                        world_hits = self.memory.search_world(world_query_vector, limit=world_rag_limit)
+                    for we in world_hits:
                         # (Re-)trigger stickiness: retrieval starts/refreshes
                         # the entry's active window.
                         if we.get("sticky_turns", 0) > 0 and we.get("source_id"):
@@ -1019,6 +1062,8 @@ class EngineGraph:
             "lore_depth_injections": lore_depth_injections,
             "module_data": accumulated.get("module_data", dict(state.get("module_data", {}))),
         }
+        if "world_data" in accumulated and accumulated["world_data"] is not state.get("world_data"):
+            return_val["world_data"] = accumulated["world_data"]
 
         return return_val
 
@@ -1241,6 +1286,9 @@ class EngineGraph:
 
         reader_active = state.get("module_configs", {}).get("__active_modules__")
         reader_active_set = set(reader_active) if isinstance(reader_active, list) else None
+        # Post-intro pass (Turn 0, no player input) should not teleport the
+        # player off the chosen start location off opening prose alone.
+        skip_world_movement = (not advance_turn) and (not (state.get("input_text") or "").strip())
 
         # Per-module extraction schema: the static manifest mutation_schema
         # merged with the dynamic on_mutation_schema hook (e.g. wb_worldgen
@@ -1248,6 +1296,8 @@ class EngineGraph:
         schemas = {}
         for mod_id, mod_data in self.registry.get_modules().items():
             if reader_active_set is not None and mod_id not in reader_active_set:
+                continue
+            if skip_world_movement and mod_id == "wb_worldgen":
                 continue
             merged = dict(mod_data["manifest"].get("mutation_schema", {}) or {})
             dyn_hook = getattr(mod_data["backend"], "on_mutation_schema", None)
@@ -1329,7 +1379,7 @@ class EngineGraph:
 
         def collect_location(mod_id, mod_data, result, produces):
             for key in ("player_location_node_id", "player_location_region",
-                        "player_location_map_id", "revealed_node_ids"):
+                        "player_location_map_id", "revealed_node_ids", "world_data"):
                 if key in result:
                     location_update[key] = result[key]
 
@@ -1350,11 +1400,12 @@ class EngineGraph:
 
         state_update["module_data"] = accumulated.get("module_data", state_update["module_data"])
 
-        if location_update.get("player_location_node_id"):
+        if location_update:
             state_update.update(location_update)
-            print(f"[Node: Reader] Player moved to node={location_update.get('player_location_node_id')}, "
-                  f"region={location_update.get('player_location_region')}, "
-                  f"map={location_update.get('player_location_map_id')}")
+            if location_update.get("player_location_node_id"):
+                print(f"[Node: Reader] Player moved to node={location_update.get('player_location_node_id')}, "
+                      f"region={location_update.get('player_location_region')}, "
+                      f"map={location_update.get('player_location_map_id')}")
 
         # Preserve the turn's input for post-turn phases (librarian modules like
         # the character tracker need to see what the player actually declared).
@@ -1401,18 +1452,23 @@ class EngineGraph:
                     inspector_ctx={"call_type": "librarian", "step": "librarian_node:importance"},
                 )
                 
-                memory_id = self.memory.add_memory(
-                    vector=vector,
-                    text=combined_text,
-                    turn=turn,
-                    importance=importance.importance,
-                    summary=memory_summary.summary,
-                    entities=memory_summary.entities,
-                    topics=memory_summary.topics,
-                    turn_range=memory_summary.turn_range or turn_range,
-                    reason=importance.reason,
-                    permanent=importance.permanent,
-                )
+                add_kwargs = {
+                    "vector": vector,
+                    "text": combined_text,
+                    "turn": turn,
+                    "importance": importance.importance,
+                    "summary": memory_summary.summary,
+                    "entities": memory_summary.entities,
+                    "topics": memory_summary.topics,
+                    "turn_range": memory_summary.turn_range or turn_range,
+                    "reason": importance.reason,
+                    "permanent": importance.permanent,
+                }
+                if "location_node_id" in inspect.signature(self.memory.add_memory).parameters:
+                    add_kwargs["location_node_id"] = state.get("player_location_node_id") or ""
+                    add_kwargs["location_map_id"] = state.get("player_location_map_id") or ""
+                    add_kwargs["location_region"] = state.get("player_location_region") or ""
+                memory_id = self.memory.add_memory(**add_kwargs)
                 print(f"[Node: Librarian] Added memory (importance={importance.importance}, permanent={importance.permanent}): {memory_summary.summary[:120]}")
                 result["last_stored_memory_id"] = memory_id
             except Exception as e:

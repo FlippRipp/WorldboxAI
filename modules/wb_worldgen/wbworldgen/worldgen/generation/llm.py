@@ -6,12 +6,39 @@ guidance is read from ``step.guidance`` so each step owns its own prompt hints.
 
 import json
 import logging
+import re
+
+from wbworldgen.worldgen.services import resolve_worldgen_model
 
 logger = logging.getLogger(__name__)
 
 #: The neutral system-prompt framing; per-world genre voice is appended by
 #: the facade from the world design's world_kind (system_framing param).
 DEFAULT_SYSTEM_FRAMING = "You are a world building AI for a tabletop roleplaying game."
+
+
+def parse_json_object(text: str) -> dict:
+    """Parse a JSON object from LLM output, stripping Markdown code fences
+    and extracting the first top-level ``{...}`` object if surrounded by prose."""
+    raw = (text or "").strip()
+    if not raw:
+        raise json.JSONDecodeError("Empty LLM response", "", 0)
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        idx = raw.find("{")
+        if idx == -1:
+            raise
+        decoder = json.JSONDecoder()
+        parsed, _ = decoder.raw_decode(raw, idx)
+    if not isinstance(parsed, dict):
+        raise json.JSONDecodeError(
+            f"Expected JSON object, got {type(parsed).__name__}", raw, 0
+        )
+    return parsed
 
 
 async def json_retry_completion(
@@ -21,29 +48,30 @@ async def json_retry_completion(
     temperature: float,
     inspector_ctx: dict,
     step_label: str = "step",
-    retry_attempts: int = 2,
+    retry_attempts: int = 1,
 ) -> dict:
     """Call the LLM expecting a JSON object, retrying on parse failure."""
     ctx = {"module_source": "wb_worldgen", **(inspector_ctx or {})}
+    msgs = list(messages)
     last_content = ""
     for attempt in range(retry_attempts + 1):
         try:
             content = await llm_service.simple_completion(
-                messages=messages,
+                messages=msgs,
                 model=model,
                 response_format={"type": "json_object"},
                 temperature=temperature,
                 inspector_ctx=ctx,
             )
-            parsed = json.loads(content)
-            return parsed
+            last_content = content or ""
+            return parse_json_object(last_content)
         except json.JSONDecodeError as e:
             logger.warning(
                 "JSON parse failed for %s (attempt %d/%d): %s",
                 step_label, attempt + 1, retry_attempts + 1, e,
             )
             if attempt < retry_attempts:
-                messages.append({
+                msgs.append({
                     "role": "user",
                     "content": (
                         f"Your response was not valid JSON. Error: {e}.\n"
@@ -79,7 +107,7 @@ def _directive_block(coverage_directive: str) -> str:
 class LLMStepGenerator:
     """Generates a step's output dict via the LLM."""
 
-    def __init__(self, llm_service=None, settings=None, model=None, temperature=None, retry_attempts: int = 2):
+    def __init__(self, llm_service=None, settings=None, model=None, temperature=None, retry_attempts: int = 1):
         self._llm = llm_service
         self._settings = settings
         self._model = model
@@ -92,8 +120,8 @@ class LLMStepGenerator:
 
     async def generate(self, step, context: dict, user_prompt: str, user_note: str = "",
                        system_framing: str = None, coverage_directive: str = "") -> dict:
-        model = self._model or self._llm.reader_model
-        temperature = self._temperature or 1.0
+        model = self._model or resolve_worldgen_model(self._llm, settings=self._settings)
+        temperature = self._temperature if self._temperature is not None else 1.0
 
         narrative = ""
         if self._settings:
@@ -149,9 +177,10 @@ and values appropriate to the world seed prompt above. Never output the schema's
         system_framing: str = None, coverage_directive: str = "",
     ) -> str:
         """Regenerate a single entry of a list field, distinct from the others."""
-        model = self._model or self._llm.reader_model
+        model = self._model or resolve_worldgen_model(self._llm, settings=self._settings)
         # Slightly above the step temperature for more variety on a single item.
-        temperature = min((self._temperature or 1.0) + 0.1, 1.0)
+        base_temp = self._temperature if self._temperature is not None else 1.0
+        temperature = min(base_temp + 0.1, 1.0)
 
         field_label = field_schema.get("label", field_key)
         field_desc = field_schema.get("description", "")
@@ -215,9 +244,10 @@ Respond with a single new '{field_label}' entry as JSON: {{"item": "..."}}"""
         Returns a dict (whole entry) when ``subfield`` is None, otherwise the new
         value for that sub-field only.
         """
-        model = self._model or self._llm.reader_model
+        model = self._model or resolve_worldgen_model(self._llm, settings=self._settings)
         # Slightly above the step temperature for more variety on a single item.
-        temperature = min((self._temperature or 1.0) + 0.1, 1.0)
+        base_temp = self._temperature if self._temperature is not None else 1.0
+        temperature = min(base_temp + 0.1, 1.0)
 
         field_label = field_schema.get("label", field_key)
         item_schema = field_schema.get("item_schema", {})

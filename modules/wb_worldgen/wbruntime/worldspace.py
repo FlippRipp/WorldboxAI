@@ -7,6 +7,9 @@ session-state readers. All accessors tolerate legacy (flat ``map`` /
 world_data to world_format 2 first.
 """
 
+import os
+import sys
+
 from wbworldgen.worldgen import mapspace as _ms
 from wbworldgen.worldgen.mapspace import (  # noqa: F401  (re-exports)
     ROOT_MAP_ID,
@@ -118,6 +121,34 @@ def node_missing_essentials(node: dict) -> bool:
     from thin air. This is the only condition worth blocking an arrival on
     (``ensure_current_node_detailed``)."""
     return not node.get("name") or not node.get("description")
+
+
+def load_world_shared():
+    """Import ``backend.engine.world_shared`` safely even when a test harness
+    puts ``modules/wb_worldgen`` (which contains a ``backend.py``) ahead of the
+    repository root on ``sys.path``."""
+    cached = sys.modules.get("backend.engine.world_shared")
+    if cached is not None:
+        return cached
+    try:
+        from backend.engine import world_shared as ws
+        return ws
+    except ImportError:
+        repo_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        mod_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        saved_path = list(sys.path)
+        existing_backend = sys.modules.get("backend")
+        if existing_backend is not None and not hasattr(existing_backend, "__path__"):
+            sys.modules.pop("backend", None)
+        try:
+            sys.path = [p for p in saved_path if os.path.abspath(p or ".") != mod_dir]
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from backend.engine import world_shared as ws
+            return ws
+        finally:
+            sys.path = saved_path
 
 
 def node_needs_detail(node: dict) -> bool:

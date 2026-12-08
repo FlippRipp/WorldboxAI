@@ -8,9 +8,11 @@ through module globals at call time, so patching works everywhere.
 """
 
 import logging
+import re
 
 from wbworldgen.worldgen.generation.llm import json_retry_completion
-from wbworldgen.worldgen.enrichment.context import build_enrichment_context
+from wbworldgen.worldgen.services import resolve_worldgen_model
+from wbworldgen.worldgen.enrichment.context import build_enrichment_context, is_named
 from wbworldgen.worldgen.enrichment.registry import PassSpec, register_pass
 from wbworldgen.worldgen.enrichment.passes.common import (
     call_with_retries,
@@ -20,6 +22,10 @@ from wbworldgen.worldgen.enrichment.passes.common import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _norm_name(name: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(name or "").lower()))
 
 
 async def generate_label(services, node: dict, context: dict, used_names=None,
@@ -38,7 +44,7 @@ async def generate_label(services, node: dict, context: dict, used_names=None,
     region = context.get("region", {})
     neighbors = context.get("neighbors", [])
 
-    neighbor_names = [n.get("name", n.get("link_id", "?")) for n in neighbors[:5]]
+    neighbor_names = [n.get("name", n.get("link_id", "?")) for n in neighbors]
     neighbor_str = ", ".join(neighbor_names) if neighbor_names else "none"
 
     region_factions = region.get("factions", [])
@@ -47,8 +53,8 @@ async def generate_label(services, node: dict, context: dict, used_names=None,
     landmarks_str = f"- Notable landmarks: {', '.join(region_landmarks)}\n" if region_landmarks else ""
     terrain_str = terrain_line(context.get("terrain", {}))
 
-    model = services.llm.module_fast_model or services.llm.reader_model
-    temperature = services.temperature or 0.9
+    model = resolve_worldgen_model(services)
+    temperature = services.temperature if services.temperature is not None else 0.9
 
     system = services.prompts(
         "enrich_label_system",
@@ -139,6 +145,8 @@ Output ONLY valid JSON: {{"name": "...", "label_description": "..."}}""",
         {"role": "system", "content": system},
         {"role": "user", "content": user_msg},
     ]
+    used_norms = {_norm_name(u) for u in (used_names or []) if _norm_name(u)}
+    json_retries = int(getattr(services, "json_retry_attempts", 1) or 0)
     try:
         result = await json_retry_completion(
             services.llm,
@@ -147,9 +155,36 @@ Output ONLY valid JSON: {{"name": "...", "label_description": "..."}}""",
             temperature=temperature,
             inspector_ctx={"call_type": "world_build", "step": "enrich:label"},
             step_label=f"enrich:label:{node_id}",
-            retry_attempts=services.json_retry_attempts,
+            retry_attempts=min(1, json_retries),
         )
-        return strip_leading_the(result.get("name", "Unknown")), result.get("label_description", "")
+        name = strip_leading_the(result.get("name", "Unknown"))
+        if name and _norm_name(name) in used_norms and json_retries > 0:
+            retry_msgs = list(messages) + [
+                {"role": "assistant", "content": f'{{"name": "{name}"}}'},
+                {
+                    "role": "user",
+                    "content": (
+                        f'The name "{name}" is already used on this map. '
+                        "Choose a completely different, unique name that is not in the already-used list. "
+                        'Output ONLY valid JSON: {"name": "...", "label_description": "..."}'
+                    ),
+                },
+            ]
+            alt = await json_retry_completion(
+                services.llm,
+                messages=retry_msgs,
+                model=model,
+                temperature=min(float(temperature) + 0.1, 1.0),
+                inspector_ctx={"call_type": "world_build", "step": "enrich:label:dedup"},
+                step_label=f"enrich:label:{node_id}:dedup",
+                retry_attempts=0,
+            )
+            alt_name = strip_leading_the(alt.get("name", ""))
+            if alt_name and _norm_name(alt_name) not in used_norms:
+                return alt_name, alt.get("label_description", "")
+        if _norm_name(name) in used_norms:
+            raise ValueError(f"Duplicate label name {name!r} for node {node_id}")
+        return name, result.get("label_description", "")
     except Exception as e:
         logger.error(f"Label generation failed for node {node_id}: {e}")
         raise
@@ -172,8 +207,8 @@ async def generate_label_batch(services, batch: list, contexts: dict,
     {"nodes": [{"id", "name", "label_description"}, ...]} payload; raises on
     failure. Run-level steering arrives as ``contexts[*]["guidance"]`` (the
     same key the single-node call reads)."""
-    model = services.llm.module_fast_model or services.llm.reader_model
-    temperature = services.temperature or 0.9
+    model = resolve_worldgen_model(services)
+    temperature = services.temperature if services.temperature is not None else 0.9
 
     # Same world (and run guidance) for every node in the batch.
     world = contexts.get(batch[0].get("id"), {}).get("world", {})
@@ -184,7 +219,7 @@ async def generate_label_batch(services, batch: list, contexts: dict,
         ctx = contexts.get(node.get("id"), {})
         region = ctx.get("region", {})
         layer = ctx.get("layer", {})
-        neighbor_names = [n.get("name") for n in ctx.get("neighbors", [])[:4] if n.get("name")]
+        neighbor_names = [n.get("name") for n in ctx.get("neighbors", []) if n.get("name")]
         parts = [
             f"{i}. id: {node.get('id')}",
             f"type: {node.get('type', 'waypoint')}",
@@ -311,7 +346,8 @@ async def run_label_batch(services, batch: list, all_nodes: list, compiled: dict
             logger.warning("Batch labeling failed (%d nodes), bisecting: %s", len(batch), e)
             mid = len(batch) // 2
             res_a, left_a = await run_label_batch(services, batch[:mid], all_nodes, compiled, used_names, _depth=1, guidance=guidance)
-            res_b, left_b = await run_label_batch(services, batch[mid:], all_nodes, compiled, used_names, _depth=1, guidance=guidance)
+            cum_used = list(used_names) + [v["name"] for v in res_a.values() if v.get("name")]
+            res_b, left_b = await run_label_batch(services, batch[mid:], all_nodes, compiled, cum_used, _depth=1, guidance=guidance)
             res_a.update(res_b)
             return res_a, left_a + left_b
         logger.warning("Batch labeling failed (%d nodes), falling back to single calls: %s", len(batch), e)
@@ -325,15 +361,16 @@ async def run_label_batch(services, batch: list, all_nodes: list, compiled: dict
 
     results = {}
     leftovers = []
-    seen = {str(n).strip().lower() for n in used_names if n}
+    seen = {_norm_name(n) for n in used_names if _norm_name(n)}
     for node in batch:
         node_id = node.get("id")
         entry = by_id.get(str(node_id))
         name = strip_leading_the(str((entry or {}).get("name") or "")).strip()
-        if not name or name.lower() in seen:
+        norm = _norm_name(name)
+        if not name or not norm or norm in seen:
             leftovers.append(node)
             continue
-        seen.add(name.lower())
+        seen.add(norm)
         results[node_id] = {"name": name,
                             "label_description": str((entry or {}).get("label_description") or "")}
     return results, leftovers
@@ -378,7 +415,7 @@ SPEC = register_pass(PassSpec(
     ),
     unit="node",
     run=_run_node,
-    is_done=lambda n: bool(n.get("name")),
+    is_done=is_named,
     requires=("maps",),
     produces=("labels",),
     batchable=True,

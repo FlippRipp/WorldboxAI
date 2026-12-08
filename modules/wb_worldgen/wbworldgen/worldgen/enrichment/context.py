@@ -8,6 +8,17 @@ from wbworldgen.mapmodel import compass_direction as _compass_direction
 #: one scan pattern shared by lints, the edit tool and structural surgery.
 LINK_TOKEN = re.compile(r"\$\{link_([^}|]+)(\|[^}]*)?\}")
 
+_PLACEHOLDER_NAMES = {"unnamed", "unknown", "none", "null", "untitled", "placeholder", "n/a", "tbd"}
+
+
+def is_named(node_or_name) -> bool:
+    """Return True when a node (or name string) carries a real, non-placeholder name."""
+    raw = node_or_name.get("name") if isinstance(node_or_name, dict) else node_or_name
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    return text.lower() not in _PLACEHOLDER_NAMES
+
 
 def collect_nodes_by_layer(compiled: dict, layer_filter: str = None) -> tuple:
     """Return (all_nodes, layer_map). Each node is a copy tagged with its
@@ -63,6 +74,10 @@ def get_neighbor_context(node: dict, all_nodes: list, compiled: dict, include_de
             "type": nb.get("type", ""),
             "direction": direction,
         }
+        if nb.get("part_of"):
+            info["part_of"] = nb["part_of"]
+        if nb.get("compound_id"):
+            info["compound_id"] = nb["compound_id"]
         if include_descriptions and nb.get("description"):
             info["description"] = nb.get("description", "")
         neighbors.append(info)
@@ -153,7 +168,10 @@ def build_enrichment_context(node: dict, all_nodes: list, compiled: dict, includ
             "premise": lore.get("premise", ""),
             "genre": world_rules.get("genre", ""),
             "tone": world_rules.get("tone", ""),
+            "magic_level": world_rules.get("magic_level", ""),
+            "tech_era": world_rules.get("tech_era", ""),
         },
+        "rules": dict(world_rules) if isinstance(world_rules, dict) else {},
         "layer": {
             "name": node_layer.get("name", "") if node_layer else node.get("layer_name", ""),
             "description": node_layer.get("description", "") if node_layer else "",
@@ -233,4 +251,4 @@ def postprocess_links(text: str, node: dict, all_nodes: list) -> str:
             return f"${{link_{nid}|{name} ({direction})}}"
         return f"${{link_{nid}}}"
 
-    return re.sub(r'\$\{link_([^}]+)\}', replacer, text)
+    return LINK_TOKEN.sub(replacer, text)

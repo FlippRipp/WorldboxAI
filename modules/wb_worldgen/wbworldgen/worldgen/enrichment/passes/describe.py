@@ -16,8 +16,10 @@ import asyncio
 import logging
 
 from wbworldgen.worldgen.generation.llm import json_retry_completion
+from wbworldgen.worldgen.services import resolve_worldgen_model
 from wbworldgen.worldgen.enrichment.context import (
     build_enrichment_context,
+    is_named,
     postprocess_links,
 )
 from wbworldgen.worldgen.enrichment.registry import PassSpec, register_pass
@@ -54,11 +56,11 @@ async def generate_description(services, node: dict, context: dict,
 
     labeled_neighbors = [n for n in neighbors if n.get("name")]
     neighbor_str = ", ".join(
-        [f"{n.get('name', '?')} ({n.get('type', '?')}, link_id: {n.get('link_id', '?')})" for n in labeled_neighbors[:5]]
+        [f"{n.get('name', '?')} ({n.get('type', '?')}, link_id: {n.get('link_id', '?')})" for n in labeled_neighbors]
     ) or "none"
 
-    model = services.llm.reader_model
-    temperature = services.temperature or 0.9
+    model = resolve_worldgen_model(services)
+    temperature = services.temperature if services.temperature is not None else 0.9
 
     channel_spec = (
         "- description: 1-3 sentences of surface flavor — what a visitor standing here perceives "
@@ -152,35 +154,26 @@ Output ONLY valid JSON: {{"description": "...", "additional_details": "..."}}"""
     ]
 
     temperature = float(temperature)
-    for attempt in range(3):
-        parsed = None
-        try:
-            parsed = await json_retry_completion(
-                services.llm,
-                messages=messages,
-                model=model,
-                temperature=temperature,
-                inspector_ctx={"call_type": "world_build", "step": f"enrich:description:{'retry' if attempt else 'initial'}"},
-                step_label=f"enrich:describe:{node_id}",
-                retry_attempts=services.json_retry_attempts,
-            )
-        except (asyncio.TimeoutError, ConnectionError, OSError) as e:
-            logger.warning("Transient error for description node %s (attempt %d): %s", node_id, attempt + 1, e)
-            if attempt < 2:
-                await asyncio.sleep(0.5 * (attempt + 1))
-                temperature = min(temperature + 0.1, 1.0)
-                continue
-            raise
-        except ValueError:
-            # JSON retries exhausted — treat like short content below.
-            logger.warning("Description JSON failed for node %s (attempt %d)", node_id, attempt + 1)
-        if parsed is not None:
-            description = str(parsed.get("description", "") or "").strip()
-            details = str(parsed.get("additional_details", "") or "").strip()
-            if len(description) >= 10:
-                return description, details
-            logger.warning("Description too short for node %s (%d chars), retrying (attempt %d)", node_id, len(description), attempt + 1)
-        temperature = min(temperature + 0.1, 1.0)
+    parsed = None
+    try:
+        parsed = await json_retry_completion(
+            services.llm,
+            messages=messages,
+            model=model,
+            temperature=temperature,
+            inspector_ctx={"call_type": "world_build", "step": "enrich:description:initial"},
+            step_label=f"enrich:describe:{node_id}",
+            retry_attempts=min(1, int(getattr(services, "json_retry_attempts", 1) or 0)),
+        )
+    except ValueError:
+        logger.warning("Description JSON failed for node %s, using fallback prose", node_id)
+
+    if parsed is not None:
+        description = str(parsed.get("description", "") or "").strip()
+        details = str(parsed.get("additional_details", "") or "").strip()
+        if len(description) >= 10:
+            return description, details
+        logger.warning("Description too short for node %s (%d chars), using fallback", node_id, len(description))
 
     if label_description:
         return label_description, ""
@@ -237,7 +230,7 @@ SPEC = register_pass(PassSpec(
     unit="node",
     run=_run_node,
     is_done=lambda n: bool(n.get("description")) and bool(n.get("additional_details")),
-    in_domain=lambda n: bool(n.get("name")),
+    in_domain=is_named,
     after=("label",),
     requires=("maps", "labels"),
     produces=("descriptions",),

@@ -3,9 +3,10 @@
   "name": "NPC System",
   "version": "1.0.0",
   "dependencies": ["wb_time_tracker"],
+  "optional_dependencies": ["wb_worldgen"],
   "consumes": {
     "state": "*",
-    "module_data": ["wb_time_tracker", "wb_plot_director", "wb_core_rpg"],
+    "module_data": ["wb_time_tracker", "wb_plot_director", "wb_core_rpg", "wb_worldgen"],
     "module_configs": ["wb_plot_director"],
     "world_data": true
   },

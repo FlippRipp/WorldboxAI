@@ -123,7 +123,7 @@ def _chaikin(points, iterations=2):
         for i in range(len(pts) - 1):
             p, q = pts[i], pts[i + 1]
             out.append((0.75 * p[0] + 0.25 * q[0], 0.75 * p[1] + 0.25 * q[1]))
-            out.append((0.25 * p[0] + 0.75 * q[0], 0.25 * q[1] + 0.75 * p[1]))
+            out.append((0.25 * p[0] + 0.75 * q[0], 0.25 * p[1] + 0.75 * q[1]))
         out.append(pts[-1])
         pts = out
     return pts

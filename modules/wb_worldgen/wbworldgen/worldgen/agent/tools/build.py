@@ -13,6 +13,8 @@ is the user-parity step-data edit; map and terrain data are deliberately
 not patchable (structural surgery and terrain edits are withheld in v1 —
 regenerate the owning step or use edit_node instead)."""
 
+import hashlib
+import json
 import re
 
 from wbworldgen.worldgen import mapspace as _ms
@@ -23,6 +25,7 @@ from wbworldgen.worldgen.catalog import produced_artifacts
 from wbworldgen.worldgen.enrichment.context import build_enrichment_context
 from wbworldgen.worldgen.enrichment.registry import PassSpec, get_pass
 from wbworldgen.worldgen.enrichment.passes.common import call_with_retries, terrain_line
+from wbworldgen.worldgen.services import resolve_worldgen_model
 
 _SLOT_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
@@ -112,6 +115,43 @@ def _validate_steering(step_id: str, world_state: dict, config: dict, note: str)
             "the hierarchy design.")
 
 
+_MAX_STEP_RUNS_PER_BUILD = 3
+
+
+def _run_step_history_store(ctx) -> dict:
+    """Per-build (or per-builder+world fallback) step invocation tracker."""
+    owner = ctx.build if getattr(ctx, "build", None) is not None else ctx.builder
+    store = getattr(owner, "_run_step_history", None)
+    if store is None:
+        store = {}
+        setattr(owner, "_run_step_history", store)
+    return store.setdefault(ctx.world_id, {"counts": {}, "last_sig": {}})
+
+
+def _step_input_signature(step, world_state: dict, config: dict, note: str) -> str:
+    """Hash everything that affects ``run_step`` output for duplicate detection."""
+    steps_data = world_state.get("steps") or {}
+    deps = list(getattr(step, "depends_on", ()) or ())
+    upstream = {
+        k: (steps_data.get(k) or {}).get("data")
+        for k in sorted(deps)
+    }
+    payload = {
+        "seed": world_state.get("seed_prompt", ""),
+        "rules": world_state.get("rules", []),
+        "notes": world_state.get("notes", []),
+        "upstream": upstream,
+        "other_steps_stamp": {
+            k: hash(json.dumps((steps_data.get(k) or {}).get("data"), sort_keys=True, default=str))
+            for k in sorted(steps_data.keys()) if k != step.id
+        },
+        "config": config or {},
+        "note": " ".join(str(note or "").split()).lower(),
+    }
+    raw = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
 async def run_step(ctx, step_id: str, config: dict = None, note: str = "") -> dict:
     """Generate (or regenerate) one pipeline step and save it approved.
     ``note`` is the steering channel — regeneration with a steering note is
@@ -142,6 +182,26 @@ async def run_step(ctx, step_id: str, config: dict = None, note: str = "") -> di
     _require_artifacts("step", step, world_state, compiled, steps)
     _validate_steering(step_id, world_state, config, note)
 
+    history = _run_step_history_store(ctx)
+    sig = _step_input_signature(step, world_state, config, note)
+    prev_sig = history["last_sig"].get(step_id)
+    prev_count = history["counts"].get(step_id, 0)
+    already_saved = bool((world_state.get("steps") or {}).get(step_id, {}).get("data"))
+    if already_saved and prev_sig == sig:
+        raise ToolError(
+            f"run_step '{step_id}' already ran with identical inputs, upstream data, "
+            "config, and steering note. Re-running it unchanged wastes turns and "
+            "produces an unsteerable re-roll. Edit nodes directly (edit_node), run "
+            "an upstream step, or pass a different steering 'note'."
+        )
+    if prev_count >= _MAX_STEP_RUNS_PER_BUILD:
+        raise ToolError(
+            f"run_step '{step_id}' reached the maximum of {_MAX_STEP_RUNS_PER_BUILD} "
+            "runs in this build session. Inspect the map with read_map and repair "
+            "specific nodes/edges with edit_node or structural tools instead of "
+            "regenerating the entire step again."
+        )
+
     # Terrain (and anything else writing per-world artifacts mid-generation)
     # resolves its target directory from this pin.
     world_state["_draft_id"] = ctx.world_id
@@ -149,6 +209,8 @@ async def run_step(ctx, step_id: str, config: dict = None, note: str = "") -> di
         step_id, world_state, world_state.get("seed_prompt", ""),
         user_note=note or "", config=config)
     builder.save_step(ctx.world_id, step_id, {"data": data, "approved": True})
+    history["last_sig"][step_id] = sig
+    history["counts"][step_id] = prev_count + 1
 
     if step_id == "map_generation":
         fresh = builder.services.compiled.load(ctx.world_id)
@@ -273,8 +335,8 @@ Pass instruction: {instruction}"""
     content = await services.llm.simple_completion(
         messages=[{"role": "system", "content": system},
                   {"role": "user", "content": user_msg}],
-        model=services.llm.reader_model,
-        temperature=services.temperature or 0.9,
+        model=resolve_worldgen_model(services),
+        temperature=services.temperature if services.temperature is not None else 0.9,
         inspector_ctx={"call_type": "world_build", "step": "enrich:custom"},
     )
     content = re.sub(r"^```[a-zA-Z]*\s*", "", (content or "").strip())

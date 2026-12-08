@@ -692,9 +692,9 @@ def test_travel_authors_new_root_node_when_no_slot_fits(builder, tmpdir):
     node = next(n for n in session_map["nodes"] if n["id"] == new_id)
     assert node["name"] == "The Salt Shrine"
     assert any({e["from"], e["to"]} == {"c1", new_id} for e in session_map["edges"])
-    # Persisted into the world itself...
+    # Runtime authoring is save-only — the shared world template stays untouched...
     data = builder.load_world(wid)["steps"]["map_generation"]["data"]
-    assert any(n["id"] == new_id for n in data["nodes"])
+    assert not any(n["id"] == new_id for n in data["nodes"])
     # ...the save file, and the RAG index.
     with open(sm.data_dir / "saves" / "save1" / "World" / "world_data.json",
               encoding="utf-8") as f:
@@ -710,7 +710,7 @@ def test_travel_start_prefetches_destination_child_map(builder, tmpdir):
     async def main():
         # Setting out toward the landmark starts its expansion in the background.
         await wbg.on_mutate_state({"player_location_node_id": "w1"}, state, None)
-        task = wbg._site_tasks.get("w1")
+        task = wbg._site_tasks.get(("save1", "w1"))
         assert task is not None
         await task
 
@@ -748,7 +748,7 @@ def test_arrival_triggers_expansion_when_prefetch_missed(builder, tmpdir):
 
     async def main():
         await wbg.on_gather_context(state, None)
-        task = wbg._site_tasks.get("c1")
+        task = wbg._site_tasks.get(("save1", "c1"))
         assert task is not None
         await task
 
@@ -762,7 +762,7 @@ def test_expansion_modes_off_and_manual_do_not_autofire(builder, tmpdir):
         sm, engine, state = _play_session(builder, tmpdir + mode, wid)
         wbg._services["settings"].values["world.site_expansion_mode"] = mode
         asyncio.run(wbg.on_gather_context(state, None))
-        assert wbg._site_tasks.get("c1") is None
+        assert wbg._site_tasks.get(("save1", "c1")) is None and not wbg._site_tasks
 
 
 def test_prefetch_skips_minor_nodes_but_enter_never_refuses(builder, tmpdir):
@@ -774,9 +774,9 @@ def test_prefetch_skips_minor_nodes_but_enter_never_refuses(builder, tmpdir):
 
     async def main():
         wbg._maybe_expand_node(state, "w1")
-        assert wbg._site_tasks.get("w1") is None  # below the prefetch floor
+        assert wbg._site_tasks.get(("save1", "w1")) is None  # below the prefetch floor
         wbg._maybe_expand_node(state, "w1", on_request=True)
-        task = wbg._site_tasks.get("w1")
+        task = wbg._site_tasks.get(("save1", "w1"))
         assert task is not None  # explicit requests always run
         await task
 

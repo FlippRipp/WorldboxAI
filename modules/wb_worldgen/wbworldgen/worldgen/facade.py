@@ -9,6 +9,7 @@ coordinator that holds the small amount of orchestration state.
 """
 
 import asyncio
+import copy
 import logging
 
 from wbworldgen.worldgen import compiler
@@ -19,6 +20,9 @@ from wbworldgen.worldgen import start_locations as _start
 from wbworldgen.worldgen.compiled_cache import CompiledWorldCache
 from wbworldgen.worldgen.generation.llm import DEFAULT_SYSTEM_FRAMING
 from wbworldgen.worldgen.enrichment import EnrichmentEngine, collect_nodes_by_layer
+from wbworldgen.worldgen.enrichment.context import build_enrichment_context, is_named, postprocess_links
+from wbworldgen.worldgen.enrichment.passes import describe as _describe_pass
+from wbworldgen.worldgen.enrichment.passes import label as _label_pass
 from wbworldgen.worldgen.expansion import SiteExpansionEngine
 from wbworldgen.worldgen.expansion import maps_expand as _maps_expand
 from wbworldgen.worldgen.expansion import sites as _sites_mod
@@ -85,6 +89,7 @@ class WorldBuilder:
             load_world=lambda world_id: self.load_world(world_id),
             terrain_store=self._persistence,
             resolve_setting=self._resolve_enrichment_setting,
+            resolve_str_setting=self._resolve_str_setting,
             semaphore=asyncio.Semaphore(self._enrichment_concurrency),
         )
 
@@ -480,6 +485,17 @@ class WorldBuilder:
                 pass
         return max(lo, min(value, hi))
 
+    def _resolve_str_setting(self, key: str, default: str = "") -> str:
+        """Live-read a string setting when wired; else return default."""
+        if self._settings is not None:
+            try:
+                configured = self._settings.get(key)
+                if configured is not None and str(configured).strip():
+                    return str(configured).strip()
+            except Exception:
+                pass
+        return default
+
     async def enrich_run(self, world_id: str, phase: str = "all", count: int = None,
                          layer_filter: str = None, rework: bool = False,
                          exclude_node_ids: list = None, on_event=None,
@@ -535,10 +551,67 @@ class WorldBuilder:
         """Current state of one map node (enrichment fields included)."""
         return self._compiled.get_node(world_id, node_id)
 
-    async def detail_nodes(self, world_id: str, node_ids: list) -> dict:
+    async def detail_nodes(self, world_id: str, node_ids: list,
+                           world_data: dict = None, persist: bool = True) -> dict:
         """Label + describe an explicit set of nodes (play-time backfill).
-        Same single-call-per-node quality as the upfront pass."""
-        return await self.enrich_run(world_id, phase="all", node_ids=list(node_ids))
+
+        When ``persist=False``, updates ``world_data`` directly in memory
+        without writing back to the shared world template under ``data/worlds/``.
+        """
+        if persist and world_data is None:
+            return await self.enrich_run(world_id, phase="all", node_ids=list(node_ids))
+
+        compiled = world_data if world_data is not None else copy.deepcopy(self._compiled.load(world_id))
+        all_nodes, _ = collect_nodes_by_layer(compiled)
+        by_id = _mapspace.node_index(compiled)
+        labeled = 0
+        described = 0
+        failed: list[str] = []
+        used_names = [n["name"] for n in all_nodes if n.get("name")]
+
+        for nid in list(node_ids or []):
+            target = by_id.get(nid)
+            if target is None:
+                continue
+            mid = _mapspace.map_of_node(compiled, nid) or compiled.get("root_map_id", "root")
+            node_ctx_arg = dict(target)
+            node_ctx_arg["map_id"] = mid
+            node_ctx_arg["layer_id"] = mid
+            if not is_named(target):
+                ctx = build_enrichment_context(node_ctx_arg, all_nodes, compiled, include_descriptions=False)
+                name, snippet = await _label_pass.label_with_retries(
+                    self._services, node_ctx_arg, ctx, used_names=used_names)
+                if name:
+                    target["name"] = name
+                    if snippet:
+                        target["label_description"] = snippet
+                    used_names.append(name)
+                    for n_mem in all_nodes:
+                        if n_mem.get("id") == nid:
+                            n_mem["name"] = name
+                            if snippet:
+                                n_mem["label_description"] = snippet
+                    labeled += 1
+                else:
+                    failed.append(nid)
+                    continue
+            if not target.get("description") or not target.get("additional_details"):
+                node_ctx_arg["name"] = target.get("name", "")
+                ctx = build_enrichment_context(node_ctx_arg, all_nodes, compiled, include_descriptions=True)
+                res = await _describe_pass.describe_with_retries(
+                    self._services, node_ctx_arg, ctx,
+                    existing_description=target.get("description", ""),
+                    existing_details=target.get("additional_details", ""))
+                if res is not None:
+                    desc, details = res
+                    if desc:
+                        target["description"] = postprocess_links(desc, target, all_nodes)
+                    if details:
+                        target["additional_details"] = postprocess_links(details, target, all_nodes)
+                    described += 1
+                else:
+                    failed.append(nid)
+        return {"labeled": labeled, "described": described, "failed_node_ids": failed}
 
     # --- child-map expansion (lazy interiors as real maps) ------------------
 
@@ -552,23 +625,42 @@ class WorldBuilder:
 
     async def expand_node(self, world_id: str, map_id: str, node_id: str,
                           force: bool = False, level_type: str = None,
-                          must_include: str = None, user_note: str = "") -> dict:
+                          must_include: str = None, user_note: str = "",
+                          world_data: dict = None, persist: bool = True) -> dict:
         """Generate (or return the cached) child map for one anchor node.
 
         One full-attention LLM call, cached under the world's ``maps/``
-        directory — every save of the world inherits it. Returns
-        {"map": MapRecord, "connections": [ConnectionRecord]}. ``level_type``
-        pins the child's level (pregenerate plans, explicit caller choice);
-        otherwise the LLM picks from the allowed levels. ``user_note``
-        steers the authoring call — the D1 channel a ``force`` regeneration
-        needs to be more than a re-roll.
+        directory when ``persist=True``; when ``persist=False`` (runtime /
+        preview start picks), mutates ``world_data`` (or a compiled copy) in
+        memory without touching the shared world template.
         """
-        if not force:
-            existing = self.get_child_map(world_id, map_id, node_id)
-            if existing:
-                return existing
-        compiled = self._compiled.load(world_id)
-        node = self._compiled.get_node(world_id, node_id)
+        if persist and world_data is None:
+            if not force:
+                existing = self.get_child_map(world_id, map_id, node_id)
+                if existing:
+                    return existing
+            compiled = self._compiled.load(world_id)
+            node = self._compiled.get_node(world_id, node_id)
+        else:
+            compiled = world_data if world_data is not None else copy.deepcopy(self._compiled.load(world_id))
+            if not force:
+                cids = _mapspace.children_by_anchor(compiled).get((map_id, node_id)) or []
+                if cids:
+                    cid = cids[0]
+                    rec = (compiled.get("maps") or {}).get(cid)
+                    if rec:
+                        conns = [c for c in (compiled.get("connections") or [])
+                                 if cid in (
+                                     _mapspace.conn_endpoints(c)[0][0],
+                                     _mapspace.conn_endpoints(c)[1][0],
+                                 )]
+                        return {"map": rec, "connections": conns}
+                if persist:
+                    existing = self.get_child_map(world_id, map_id, node_id)
+                    if existing:
+                        return existing
+            node = _mapspace.node_index(compiled).get(node_id)
+
         if node is None:
             raise ValueError(f"Unknown map node: {node_id}")
         max_locations = self._resolve_enrichment_setting("world.site_max_sublocations", 10, 4, 16)
@@ -578,12 +670,28 @@ class WorldBuilder:
             template_vocab=compiled.get("template_vocab"),
             level_type=level_type, total_nodes=child_nodes, world_id=world_id,
             must_include=must_include, user_note=user_note)
-        self._persistence.save_child_map(world_id, bundle)
-        # Keep the cached compiled world truthful without a full invalidation
-        # (a reload would also re-read maps/ via load_world).
+        if persist:
+            self._persistence.save_child_map(world_id, bundle)
+        # Keep the active compiled world truthful without duplicate connections.
         record = bundle["map"]
         compiled.setdefault("maps", {})[record["map_id"]] = record
-        compiled.setdefault("connections", []).extend(bundle["connections"])
+        existing_conns = compiled.setdefault("connections", [])
+        seen_conn = {
+            tuple(sorted(_mapspace.conn_endpoints(c)))
+            for c in existing_conns if isinstance(c, dict)
+            and any(_mapspace.conn_endpoints(c))
+        }
+        for c in bundle.get("connections") or []:
+            if not isinstance(c, dict):
+                continue
+            eps = _mapspace.conn_endpoints(c)
+            if not any(eps):
+                existing_conns.append(c)
+                continue
+            ckey = tuple(sorted(eps))
+            if ckey not in seen_conn:
+                seen_conn.add(ckey)
+                existing_conns.append(c)
         compiled.pop("_node_by_id", None)
         # A terrain-flagged child brings its own rasters — drop the attached
         # terrain cache so enrichment re-loads with the new map included.
@@ -592,21 +700,66 @@ class WorldBuilder:
         return bundle
 
     async def grow_child_map(self, world_id: str, map_id: str, description: str,
-                             near_node_id: str = None) -> dict | None:
-        """Author ONE new location onto an existing child map — the story
-        walked somewhere inside a site that isn't on its map yet ("the
-        storage building behind the school"). ``near_node_id`` (the player's
-        current node) anchors the placement and the fallback adjacency.
+                             near_node_id: str = None,
+                             world_data: dict = None, persist: bool = True) -> dict | None:
+        """Author ONE new location onto an existing child/in-memory map.
 
-        Returns ``{"node", "edges", "created"}`` — ``created`` is False when
-        the request matched an already-existing location — or the engine's
-        ``{"belongs_outside": True}`` veto (the place is its own destination
-        in the wider world; the caller authors it outside instead), or None
-        when the map isn't a persisted child map or authoring failed."""
-        bundle = self._persistence.load_child_map(world_id, map_id)
+        When ``persist=False``, operates in memory on ``world_data`` without
+        writing back to the shared world template.
+        """
+        compiled = world_data if world_data is not None else self._compiled.load(world_id)
+        bundle = None
+        persisted_child = False
+        if persist and world_data is None:
+            bundle = self._persistence.load_child_map(world_id, map_id)
+            persisted_child = bundle is not None
+        if bundle is None:
+            rec = _mapspace.get_map(compiled, map_id)
+            if rec is not None and (map_id != compiled.get("root_map_id") or not persist or rec.get("anchor_node_id")):
+                conns = [c for c in (compiled.get("connections") or [])
+                         if map_id in (
+                             _mapspace.conn_endpoints(c)[0][0],
+                             _mapspace.conn_endpoints(c)[1][0],
+                         )]
+                bundle = {"map": rec, "connections": conns}
         if not bundle:
             return None
-        compiled = self._compiled.load(world_id)
+        if not persist and world_data is not None:
+            desc_clean = str(description or "").strip().rstrip(".")
+            desc_lower = desc_clean.lower()
+            desc_key = _maps_expand.join_key(desc_clean) if desc_clean else ""
+            local_nodes = bundle["map"].get("nodes") or []
+            has_local_named = any(
+                (str(n.get("name") or "").strip().lower() == desc_lower
+                 or (desc_key and _maps_expand.join_key(n.get("name") or "") == desc_key))
+                for n in local_nodes if str(n.get("name") or "").strip()
+            )
+            if desc_clean and not has_local_named:
+                template_bundle = self._persistence.load_child_map(world_id, map_id)
+                t_map = (template_bundle or {}).get("map") if isinstance(template_bundle, dict) else None
+                if isinstance(t_map, dict):
+                    hit = next(
+                        (
+                            tn for tn in (t_map.get("nodes") or [])
+                            if str(tn.get("name") or "").strip() and (
+                                str(tn.get("name") or "").strip().lower() == desc_lower
+                                or (desc_key and _maps_expand.join_key(tn.get("name") or "") == desc_key)
+                            )
+                        ),
+                        None,
+                    )
+                    if hit is not None:
+                        save_node = next(
+                            (n for n in local_nodes if n.get("id") == hit.get("id")),
+                            None,
+                        )
+                        if save_node is None or not str(save_node.get("name") or "").strip():
+                            tid = hit.get("id")
+                            t_edges = [
+                                dict(e) for e in (t_map.get("edges") or [])
+                                if e.get("from") == tid or e.get("to") == tid
+                            ]
+                            return {"node": dict(hit), "edges": t_edges, "created": False}
         try:
             grown = await self._maps_expand.grow(
                 compiled, bundle["map"], description, near_node_id=near_node_id,
@@ -616,11 +769,19 @@ class WorldBuilder:
             return None
         if not grown:
             return None
-        if grown.get("created"):
-            self._persistence.save_child_map(world_id, bundle)
+        if grown.get("created") and persist:
+            if persisted_child:
+                self._persistence.save_child_map(world_id, bundle)
+            else:
+                new_node = grown.get("node")
+                new_edges = grown.get("edges") or []
+                if new_node:
+                    self._persistence.append_map_node(world_id, map_id, new_node, new_edges)
             # The bundle's record is a fresh read, not the cached compiled's —
             # drop the cache so the next load sees the grown map.
             self._compiled.invalidate(world_id)
+        elif grown.get("created"):
+            compiled.pop("_node_by_id", None)
         return grown
 
     async def pregenerate_planned_maps(self, world_id: str, on_event=None) -> dict:
@@ -685,17 +846,26 @@ class WorldBuilder:
         compiled = self.compile_world(self.load_world(world_id))
         return _start.find_start_candidate(compiled, node_id)
 
-    async def llm_pick_start_location(self, world_id: str, preference: str, llm):
+    async def llm_pick_start_location(self, world_id: str, preference: str, llm,
+                                      world_data: dict = None, persist: bool = True):
         """Choose where the story starts, descending the map hierarchy — the
         full contract lives on ``start_locations.pick_start_location``."""
-        return await _start.pick_start_location(self, world_id, preference, llm)
+        if persist and world_data is None:
+            return await _start.pick_start_location(self, world_id, preference, llm)
+        return await _start.pick_start_location(
+            self, world_id, preference, llm, world_data=world_data, persist=persist)
 
     async def author_location(self, world_id: str, description: str,
-                              anchor_node_id: str = None) -> dict | None:
+                              anchor_node_id: str = None,
+                              world_data: dict = None, persist: bool = True) -> dict | None:
         """Author a brand-new named location for a free-text description —
         see ``start_locations.author_location``."""
+        if persist and world_data is None:
+            return await _start.author_location(self, world_id, description,
+                                                anchor_node_id=anchor_node_id)
         return await _start.author_location(self, world_id, description,
-                                            anchor_node_id=anchor_node_id)
+                                            anchor_node_id=anchor_node_id,
+                                            world_data=world_data, persist=persist)
 
     # --- mock fixtures (kept as methods for direct callers/tests) ----------
 

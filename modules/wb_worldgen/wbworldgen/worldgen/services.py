@@ -83,10 +83,12 @@ class GenServices:
     terrain_store: Any = None
     #: Live integer-setting read: ``resolve_setting(key, default, lo, hi)``.
     resolve_setting: Callable[[str, int, int, int], int] = None
+    #: Live string-setting read: ``resolve_str_setting(key, default) -> str``.
+    resolve_str_setting: Optional[Callable[[str, str], str]] = None
     #: World-builder LLM temperature; None means each call's own default.
     temperature: Optional[float] = None
     #: Retry budget for JSON-mode LLM calls.
-    json_retry_attempts: int = 2
+    json_retry_attempts: int = 1
     #: Global ceiling on concurrent generation LLM calls. Replaced wholesale
     #: when concurrency is resized; in-flight holders release on the object
     #: they acquired, so swapping mid-flight is safe.
@@ -99,3 +101,53 @@ class GenServices:
         if self.resolve_setting is None:
             return max(lo, min(default, hi))
         return self.resolve_setting(key, default, lo, hi)
+
+
+def resolve_worldgen_model(
+    services_or_llm: Any,
+    *,
+    llm: Any = None,
+    settings: Any = None,
+    default_tier: str = "smartest",
+) -> Optional[str]:
+    """Resolve the model name to use for world generation, enrichment, and
+    runtime world authoring.
+
+    Defaults to ``storyteller_model`` (``"smartest"`` tier), honoring the
+    ``world.generation_ai_model`` setting (``"smartest"`` | ``"balanced"`` |
+    ``"fastest"``) when wired, and gracefully falling back on partial test
+    stubs that only define ``reader_model`` or ``module_fast_model``.
+    """
+    svc_llm = llm if llm is not None else getattr(services_or_llm, "llm", services_or_llm)
+    if svc_llm is None:
+        return None
+
+    tier = None
+    if settings is not None and callable(getattr(settings, "get", None)):
+        try:
+            tier = settings.get("world.generation_ai_model")
+        except Exception:
+            tier = None
+    elif callable(getattr(services_or_llm, "resolve_str_setting", None)):
+        try:
+            tier = services_or_llm.resolve_str_setting("world.generation_ai_model", default_tier)
+        except Exception:
+            tier = None
+
+    norm_tier = str(tier or default_tier or "smartest").strip().lower()
+    if norm_tier == "fastest":
+        attrs = ("module_fast_model", "reader_model", "storyteller_model")
+    elif norm_tier == "balanced":
+        attrs = ("reader_model", "storyteller_model", "module_fast_model")
+    else:
+        attrs = ("storyteller_model", "reader_model", "module_fast_model")
+
+    for attr in attrs:
+        val = getattr(svc_llm, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for attr in attrs:
+        val = getattr(svc_llm, attr, None)
+        if val is not None and not isinstance(val, bool):
+            return val
+    return None

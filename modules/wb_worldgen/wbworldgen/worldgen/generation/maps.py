@@ -5,6 +5,8 @@ import logging
 import re as _re
 
 from wbworldgen.worldgen.generation.binding import bind_named_locations as _bind_named_locations
+from wbworldgen.worldgen.generation.city_map import build_authored_city_map as _build_authored_city_map
+from wbworldgen.worldgen.generation.overworld import build_authored_overworld_map as _build_authored_overworld_map
 from wbworldgen.worldgen.generation.overworld import generate_map as _generate_map_static
 from wbworldgen.worldgen.generation.overworld import generate_multilayer_map as _generate_multilayer_map
 from wbworldgen.worldgen.compiler import build_compiled_for_map, collect_scope_content
@@ -175,6 +177,26 @@ class MapStepGenerator:
         parallel_maps = [p for p in (hierarchy_data.get("parallel_maps") or [])
                          if isinstance(p, dict) and p.get("label")]
 
+        if not config or "total_nodes" not in config:
+            root_content = scope_content.get("") or {}
+            authored_root = list(root_content.get("named_locations") or [])
+            if not authored_root:
+                for reg in (compiled.get("regions") or {}).get("regions") or []:
+                    rname = str(reg.get("name") or "").strip()
+                    for loc in reg.get("named_locations") or []:
+                        entry = dict(loc)
+                        if rname and not entry.get("region"):
+                            entry["region"] = rname
+                        authored_root.append(entry)
+            want_intentional = bool((config or {}).get("intentional")) or len(authored_root) >= 3
+        else:
+            authored_root = []
+            want_intentional = bool((config or {}).get("intentional"))
+
+        from wbworldgen.worldgen.design import designed_levels
+        levels = designed_levels(world_state)
+        root_mpl = levels[0].get("minutes_per_leg") if levels else None
+
         if generator_id and generator_id != "world_map":
             seed = (config or {}).get("seed") or step_data.get("seed") or None
             if parallel_maps:
@@ -186,6 +208,14 @@ class MapStepGenerator:
                     lmap = layer.get("map", {})
                     _bind_scope(lmap.get("nodes", []), scope_label, lmap.get("edges"))
                 return result
+            if generator_id == "city_roadnet" and want_intentional:
+                return _build_authored_city_map({
+                    "compiled_world": compiled,
+                    "locations": authored_root,
+                    "seed": seed,
+                    "id_prefix": "",
+                    "minutes_per_leg": root_mpl,
+                })
             from wbworldgen.worldgen.generation.registry import get_generator
             result = get_generator(generator_id).build({
                 "compiled_world": compiled,
@@ -273,6 +303,16 @@ class MapStepGenerator:
             )
 
         terrain = self._load_terrain(world_id, "main")
+        if want_intentional and (not config or "total_nodes" not in config):
+            seed = (config or {}).get("seed") or step_data.get("seed") or None
+            return _build_authored_overworld_map({
+                "compiled_world": compiled,
+                "locations": authored_root,
+                "terrain": terrain,
+                "seed": seed,
+                "id_prefix": "",
+                "minutes_per_leg": root_mpl,
+            })
         result = _generate_map_static(compiled, total_nodes=total_nodes,
                                       terrain=terrain).to_dict()
         _bind_scope(result.get("nodes", []), "", result.get("edges"))

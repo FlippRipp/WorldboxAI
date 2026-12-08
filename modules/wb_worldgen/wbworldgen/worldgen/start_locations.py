@@ -1,27 +1,75 @@
 """Start-location discovery + LLM-assisted selection for a saved world."""
 
+import copy
+import inspect
 import json
 import logging
 import random
+import re
 from typing import Optional
+
+from wbworldgen.worldgen.generation.llm import parse_json_object
+from wbworldgen.worldgen.services import resolve_worldgen_model
 
 logger = logging.getLogger(__name__)
 
 
+def _norm_key(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+
+
 def _find_node_region(node_id: str, compiled: dict) -> str:
     from wbworldgen.worldgen import mapspace as _ms
-    for m in _ms.maps_by_id(compiled).values():
+    maps = _ms.maps_by_id(compiled)
+    node_map = {}
+    for mid, m in maps.items():
         for region in m.get("regions", []) or []:
-            if node_id in region.get("node_ids", []):
+            if node_id in (region.get("node_ids") or []):
                 return region.get("region_name", "")
-    for node in _ms.all_nodes(compiled):
-        if node.get("id") == node_id:
-            desc = node.get("description", "")
-            for region_data in compiled.get("regions", {}).get("regions", []):
-                region_name = region_data.get("name", "")
-                if region_name and region_name.lower() in desc.lower():
-                    return region_name
+        for node in m.get("nodes", []) or []:
+            if node.get("id"):
+                node_map[node["id"]] = (mid, node)
+
+    cur_id = node_id
+    visited = set()
+    while cur_id and cur_id not in visited:
+        visited.add(cur_id)
+        entry = node_map.get(cur_id)
+        if entry is None:
+            break
+        mid, node = entry
+        if node.get("region"):
+            return str(node["region"])
+        m = maps.get(mid) or {}
+        for region in m.get("regions", []) or []:
+            if cur_id in (region.get("node_ids") or []):
+                return region.get("region_name", "")
+        cur_id = m.get("anchor_node_id") or ""
+
+    entry = node_map.get(node_id)
+    if entry is not None:
+        desc = (entry[1].get("description") or "").lower()
+        for region_data in (compiled.get("regions") or {}).get("regions", []) or []:
+            region_name = region_data.get("name", "")
+            if region_name and region_name.lower() in desc:
+                return region_name
     return ""
+
+
+def _ancestor_chain(compiled: dict, map_id: str) -> list[str]:
+    from wbworldgen.worldgen import mapspace as _ms
+    ancestors = []
+    seen_maps = set()
+    cur_mid = map_id
+    while cur_mid and cur_mid not in seen_maps:
+        seen_maps.add(cur_mid)
+        m = _ms.get_map(compiled, cur_mid)
+        if not m or not m.get("anchor_node_id"):
+            break
+        ancestors.append(m["anchor_node_id"])
+        cur_mid = m.get("parent_map_id") or ""
+    ancestors.reverse()
+    return ancestors
 
 
 def _candidate(node: dict, map_id: str, map_label: str, compiled: dict) -> dict:
@@ -29,7 +77,7 @@ def _candidate(node: dict, map_id: str, map_label: str, compiled: dict) -> dict:
         "node_id": node.get("id"),
         "name": node.get("name"),
         "type": node.get("type", "location"),
-        "description": node.get("description", "")[:300],
+        "description": node.get("description", ""),
         "region": _find_node_region(node.get("id"), compiled),
         "map_id": map_id,
         "map_label": map_label,
@@ -84,8 +132,35 @@ def find_start_candidate(compiled: dict, node_id: str) -> Optional[dict]:
     for mid, m in _ms.maps_by_id(compiled).items():
         for node in m.get("nodes", []):
             if node.get("id") == node_id and node.get("name"):
-                return _candidate(node, mid, m.get("label", mid), compiled)
+                entry = _candidate(node, mid, m.get("label", mid), compiled)
+                ancestors = _ancestor_chain(compiled, mid)
+                if ancestors:
+                    entry["ancestor_node_ids"] = ancestors
+                return entry
     return None
+
+
+def _best_fallback_candidate(candidates: list[dict], preference: str = "") -> Optional[dict]:
+    """Pick the best existing candidate deterministically by preference keyword
+    overlap without making a duplicate LLM call."""
+    if not candidates:
+        return None
+    pref_tokens = set(_norm_key(preference).split())
+    if not pref_tokens:
+        return candidates[0]
+
+    def _score(c: dict) -> tuple:
+        text = " ".join([
+            str(c.get("name") or ""),
+            str(c.get("type") or ""),
+            str(c.get("region") or ""),
+            str(c.get("description") or ""),
+        ])
+        tokens = set(_norm_key(text).split())
+        name_tokens = set(_norm_key(c.get("name") or "").split())
+        return (len(pref_tokens & name_tokens), len(pref_tokens & tokens))
+
+    return max(candidates, key=_score)
 
 
 async def llm_pick_start_location(compiled: dict, candidates: list[dict], preference: str, llm,
@@ -122,7 +197,7 @@ async def llm_pick_start_location(compiled: dict, candidates: list[dict], prefer
     world_name = compiled.get("lore", {}).get("world_name", "the world")
     world_premise = compiled.get("lore", {}).get("premise", "")
     candidates_summary = "\n".join(
-        f"- {c['node_id']}: {c['name']} ({c['type']}) in {c['region']} — {c['description'][:200]}"
+        f"- {c['node_id']}: {c['name']} ({c['type']}) in {c['region']} — {c['description']}"
         for c in candidates
     )
     system = (
@@ -169,7 +244,8 @@ async def llm_pick_start_location(compiled: dict, candidates: list[dict], prefer
         else:
             no_match_instruction = (
                 "\nIf NONE of the locations genuinely fits the preference, do not force a poor match: "
-                'return {"node_id": "NONE", "wanted": "one short phrase describing the kind of place the player wants"}.'
+                'return {"node_id": "NONE", "wanted": "one short phrase describing the kind of place the player wants", '
+                '"fallback_node_id": "<closest existing node_id in case creation cannot run>"}.'
                 "\nBut a preference naming a PART of a listed location (its rooftop, storage building, "
                 "courtyard, a room inside it) is NOT a no-match — pick that location and name the part "
                 'in "inside"; the scene plays out in that part of it.'
@@ -185,18 +261,23 @@ Available locations:
 
 Pick the single best matching location. Return JSON: {{"node_id": "...", "name": "...", "reason": "one sentence why"}}{exterior_instruction}{inside_capture}{no_match_instruction}"""
     try:
+        model = resolve_worldgen_model(llm)
         content = await llm.simple_completion(
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user_msg}],
-            model=llm.reader_model,
+            model=model,
             response_format={"type": "json_object"},
             inspector_ctx={"call_type": "reader", "step": "world_build:pick_start"},
         )
-        choice = json.loads(content)
+        choice = parse_json_object(content)
         chosen_id = choice.get("node_id", "")
         if inside_of is not None and str(chosen_id).upper() == "EXTERIOR":
             return {"exterior": True}
         if allow_no_match and str(chosen_id).upper() == "NONE":
-            return {"no_match": True, "wanted": choice.get("wanted") or preference}
+            return {
+                "no_match": True,
+                "wanted": choice.get("wanted") or preference,
+                "fallback_node_id": str(choice.get("fallback_node_id") or "").strip(),
+            }
         for c in candidates:
             if c["node_id"] == chosen_id:
                 c["reason"] = choice.get("reason", "")
@@ -361,21 +442,22 @@ async def generate_start_location(compiled: dict, preference: str, wanted: str, 
     back to picking the best existing candidate.
     """
     slots = _unnamed_slots(compiled, anchor_node_id=anchor_node_id)
-    if not slots:
-        return None
 
     lore = compiled.get("lore", {})
     rules = compiled.get("rules", {})
     regions = compiled.get("regions", {}).get("regions", [])
     from wbworldgen.worldgen import mapspace as _ms
     world_maps = _ms.maps_by_id(compiled)
+    has_any_named = any(n.get("name") for m in world_maps.values() for n in m.get("nodes", []))
+    if not slots and not has_any_named:
+        return None
 
     regions_block = "\n".join(
-        f"- {r.get('name', '')}: terrain {r.get('terrain', 'unknown')[:150]}; climate {r.get('climate', 'unknown')[:100]}"
+        f"- {r.get('name', '')}: terrain {r.get('terrain', 'unknown')}; climate {r.get('climate', 'unknown')}"
         for r in regions if r.get("name")
     ) or "- (no region details)"
     layers_block = "\n".join(
-        f"- {mid}: {m.get('label', '')} ({m.get('level_type', 'surface')}) — {m.get('description', '')[:150]}"
+        f"- {mid}: {m.get('label', '')} ({m.get('level_type', 'surface')}) — {m.get('description', '')}"
         for mid, m in world_maps.items()
     ) if len(world_maps) > 1 else ""
     layers_section = f"\nWorld maps:\n{layers_block}\n" if layers_block else ""
@@ -394,12 +476,14 @@ async def generate_start_location(compiled: dict, preference: str, wanted: str, 
             parts.append(f"distance from player {n['anchor_distance']:.0f}")
         return ", ".join(parts)
 
-    slots_block = "\n".join(_slot_line(n) for n in slots)
+    slots_block = "\n".join(_slot_line(n) for n in slots) if slots else (
+        '- (no unnamed slots — return {"node_id": "NEW", "near_node_id": "<named place id>", ...} or {"belongs_inside": "<named place id>"})'
+    )
     world_name = lore.get("world_name", "the world")
 
     # Named places (with ids) double as founding anchors for the NEW answer;
     # the typical route leg is the unit the distance rules speak in.
-    slot_maps = {s.get("map_id") for s in slots}
+    slot_maps = {s.get("map_id") for s in slots} or set(world_maps.keys())
     named_lines = []
     for mid, m in world_maps.items():
         for n in m.get("nodes", []):
@@ -488,18 +572,21 @@ Found a new location matching the request at the best-fitting position. Return J
 "reason": "one sentence why this position fits",
 "scene_inside": "<ONLY when the requested scene happens at a specific spot INSIDE the new location (a room, hall, deck...): that spot in a few words — otherwise omit>"}}"""
     try:
+        model = resolve_worldgen_model(llm)
         content = await llm.simple_completion(
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user_msg}],
-            model=llm.reader_model,
+            model=model,
             response_format={"type": "json_object"},
             inspector_ctx={"call_type": "reader", "step": "world_build:generate_start"},
         )
-        authored = json.loads(content)
+        authored = parse_json_object(content)
     except Exception as e:
         logger.error(f"Start location generation failed: {e}")
         return None
 
     slot_ids = {str(s.get("id")) for s in slots}
+    if authored.get("belongs_outside"):
+        return {"belongs_outside": True}
     inside_ref = str(authored.get("belongs_inside", "")).strip()
     if inside_ref:
         # The place is a sub-location of an existing site, not a map position
@@ -511,13 +598,30 @@ Found a new location matching the request at the best-fitting position. Return J
             return {"belongs_inside": inside_ref}
         logger.warning("belongs_inside answer names no known place (%r); ignoring", inside_ref)
     scene_inside = str(authored.get("scene_inside", "") or "").strip()
+    raw_name = str(authored.get("name", "")).strip()
+    norm_raw = _norm_key(raw_name)
+    if norm_raw:
+        from wbworldgen.worldgen import mapspace as _ms4
+        existing_match = next(
+            (n for n in _ms4.all_nodes(compiled)
+             if n.get("name") and _norm_key(n["name"]) == norm_raw),
+            None,
+        )
+        if existing_match is not None:
+            matched = find_start_candidate(compiled, existing_match["id"])
+            if matched is not None:
+                matched["reason"] = str(authored.get("reason", "")).strip()
+                if scene_inside:
+                    matched["inside_hint"] = scene_inside
+                matched["matched_existing"] = True
+                return matched
     node_id = str(authored.get("node_id", ""))
     if node_id.upper() == "NEW":
         founded = _found_new_node(compiled, authored, fallback_anchor_id=anchor_node_id)
         if founded is not None and scene_inside:
             founded["scene_inside"] = scene_inside
         return founded
-    name = str(authored.get("name", "")).strip()
+    name = raw_name
     if node_id not in slot_ids or not name:
         logger.warning("Start location generation returned invalid node_id/name; falling back")
         return None
@@ -546,29 +650,106 @@ Found a new location matching the request at the best-fitting position. Return J
 
 #: Safety net for the start-location descent: author→expand→author chains
 #: deeper than this are pathological, not worlds.
-MAX_START_DESCENT = 5
+MAX_START_DESCENT = 3
 
 
-async def pick_start_location(builder, world_id: str, preference: str, llm):
+def _accepts_kw(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+async def _call_builder_expand(builder, world_id: str, map_id: str, node_id: str,
+                               *, must_include: str = "", compiled: dict = None,
+                               persist: bool = True) -> dict:
+    fn = builder.expand_node
+    kwargs = {"must_include": must_include}
+    if not persist and _accepts_kw(fn, "world_data") and _accepts_kw(fn, "persist"):
+        kwargs["world_data"] = compiled
+        kwargs["persist"] = False
+    return await fn(world_id, map_id, node_id, **kwargs)
+
+
+async def _call_builder_grow(builder, world_id: str, map_id: str, description: str,
+                             *, near_node_id: str = None, compiled: dict = None,
+                             persist: bool = True) -> dict | None:
+    fn = builder.grow_child_map
+    kwargs = {}
+    if near_node_id is not None:
+        kwargs["near_node_id"] = near_node_id
+    if not persist and _accepts_kw(fn, "world_data") and _accepts_kw(fn, "persist"):
+        kwargs["world_data"] = compiled
+        kwargs["persist"] = False
+    return await fn(world_id, map_id, description, **kwargs)
+
+
+def _apply_generated_start_in_memory(builder, compiled: dict, authored: dict) -> dict:
+    """Apply an authored start location directly into ``compiled`` without
+    mutating the shared world template on disk."""
+    from wbworldgen.worldgen import mapspace as _ms
+    node_id = authored["node_id"]
+    importance = builder.MAJOR_IMPORTANCE_FLOOR if authored.get("type") == "landmark" else 8
+    new_node = authored.get("new_node")
+    if new_node is not None:
+        new_node = dict(new_node)
+        new_node["importance"] = importance
+        map_id = authored.get("map_id") or _ms.ROOT_MAP_ID
+        target_map = _ms.get_map(compiled, map_id)
+        if target_map is not None:
+            target_map.setdefault("nodes", []).append(new_node)
+            target_map.setdefault("edges", []).extend(
+                [dict(e) for e in (authored.get("new_edges") or [])]
+            )
+            region_name = new_node.get("region")
+            if region_name:
+                for reg in target_map.get("regions") or []:
+                    if reg.get("region_name") == region_name and node_id not in (reg.get("node_ids") or []):
+                        reg.setdefault("node_ids", []).append(node_id)
+                        break
+    else:
+        target = _ms.node_index(compiled).get(node_id)
+        if target is not None:
+            target["name"] = authored["name"]
+            target["type"] = authored.get("type", target.get("type", "landmark"))
+            target["importance"] = importance
+            if authored.get("label_description"):
+                target["label_description"] = authored["label_description"]
+            if authored.get("description"):
+                target["description"] = authored["description"]
+            if authored.get("additional_details"):
+                target["additional_details"] = authored["additional_details"]
+    compiled.pop("_node_by_id", None)
+
+    for entry in get_start_locations(compiled):
+        if entry.get("node_id") == node_id:
+            entry["reason"] = authored.get("reason", "")
+            entry["generated"] = True
+            if new_node is not None:
+                entry["new_node"] = dict(new_node)
+                entry["new_edges"] = [dict(e) for e in authored.get("new_edges") or []]
+            return entry
+    return {**authored, "generated": True}
+
+
+async def pick_start_location(builder, world_id: str, preference: str, llm,
+                              world_data: dict = None, persist: bool = True):
     """Choose where the story starts, descending the map hierarchy.
 
-    Level by level (world → city → building → room ...) the best match
-    for the preference is picked among one map's places; when the chosen
-    place has a child map the descent continues inside it (with an
-    EXTERIOR answer to stop at the place itself). At any level a no-match
-    authors a brand-new location — on the level's unnamed map positions
-    (or founded beside an anchor) at the top, or grown onto the interior
-    map below — and when the scene calls for a spot inside a place with
-    no interior map yet, the interior is expanded on the spot with that
-    spot required to exist (``must_include``).
-
-    The returned candidate may carry ``ancestor_node_ids`` (the container
-    chain walked down, for fog-of-war reveal) and ``world_modified``
-    (something was authored or expanded; callers holding a compiled world
-    should recompile)."""
+    When ``persist=False``, keeps all authored or expanded locations strictly
+    in memory (attaching ``_draft_world_data`` when modified) instead of writing
+    back to the shared world template under ``data/worlds/``.
+    """
     from wbworldgen.worldgen import mapspace as _mapspace
 
-    compiled = builder.compile_world(builder.load_world(world_id))
+    if world_data is not None:
+        compiled = copy.deepcopy(world_data) if not persist else world_data
+    else:
+        loaded = builder.compile_world(builder.load_world(world_id))
+        compiled = copy.deepcopy(loaded) if not persist else loaded
     live = llm is not None and getattr(llm, "mode", "mock") != "mock"
 
     top_map_ids = [mid for mid, m in _mapspace.maps_by_id(compiled).items()
@@ -581,76 +762,124 @@ async def pick_start_location(builder, world_id: str, preference: str, llm):
     world_modified = False
     if isinstance(result, dict) and result.get("no_match"):
         wanted = result.get("wanted", "")
+        fallback_id = str(result.get("fallback_node_id") or "").strip()
         authored = await generate_start_location(
             compiled, preference, wanted, llm)
-        if authored and authored.get("belongs_inside"):
-            # The requested start is inside an existing place — start the
-            # descent at that place, with the request as the spot to find
-            # (or create) inside it.
-            inside = next((c for c in candidates
-                           if c.get("node_id") == authored["belongs_inside"]), None)
+        if authored and authored.get("matched_existing"):
+            result = authored
+        elif authored and authored.get("belongs_inside"):
+            # The requested start is inside an existing place — resolve it
+            # across all maps (including landmarks/settlements), with the spot
+            # as inside_hint.
+            inside = (
+                next((c for c in candidates if c.get("node_id") == authored["belongs_inside"]), None)
+                or find_start_candidate(compiled, authored["belongs_inside"])
+            )
             if inside is not None:
                 result = dict(inside)
                 result["inside_hint"] = wanted
             else:
                 authored = None
                 result = None
-        elif authored:
+        elif authored and not authored.get("belongs_outside"):
             scene_inside = authored.get("scene_inside", "")
-            result = _persist_generated_start(builder, world_id, authored)
+            if persist:
+                result = _persist_generated_start(builder, world_id, authored)
+                compiled = builder.compile_world(builder.load_world(world_id))
+            else:
+                result = _apply_generated_start_in_memory(builder, compiled, authored)
             world_modified = True
-            compiled = builder.compile_world(builder.load_world(world_id))
             if scene_inside:
                 result["inside_hint"] = scene_inside
+        else:
+            authored = None
         if not authored:
-            # Generation failed — settle for the best existing candidate.
-            result = await llm_pick_start_location(
-                compiled, candidates, preference, llm)
+            # Generation failed — resolve best fallback without repeating an LLM call.
+            picked_fb = (
+                next((c for c in candidates if c.get("node_id") == fallback_id), None)
+                if fallback_id else None
+            )
+            result = dict(picked_fb or _best_fallback_candidate(candidates, preference) or {})
+            if not result:
+                result = None
 
     if result is None or not live or not preference \
             or preference.lower() == "random":
+        if result and world_modified:
+            result["world_modified"] = True
+            if not persist:
+                result["_draft_world_data"] = compiled
         return result
 
     result = await _descend_start_location(
-        builder, world_id, compiled, result, preference, llm)
-    if world_modified:
+        builder, world_id, compiled, result, preference, llm, persist=persist)
+    if world_modified or result.get("world_modified"):
         result["world_modified"] = True
+        if not persist:
+            result["_draft_world_data"] = compiled
     return result
 
 
 async def _descend_start_location(builder, world_id: str, compiled: dict,
-                                  result: dict, preference: str, llm) -> dict:
+                                  result: dict, preference: str, llm,
+                                  persist: bool = True) -> dict:
     """Walk the picked start down the map hierarchy (see
-    ``pick_start_location``). Sets ``world_modified`` on the result
-    when an interior was expanded or a room grown along the way."""
+    ``pick_start_location``). Guards against loop/duplicate-hint cycles."""
     from wbworldgen.worldgen import mapspace as _mapspace
     from wbworldgen.worldgen.expansion import maps_expand as _maps_expand
 
-    ancestors = []
+    ancestors = list(result.get("ancestor_node_ids") or [])
+    visited_nodes: set[tuple[str, str]] = set()
+    visited_hints: set[str] = set()
+
     for _ in range(MAX_START_DESCENT):
         node_id = result.get("node_id")
         map_id = result.get("map_id") or _mapspace.ROOT_MAP_ID
+        if not node_id or (map_id, node_id) in visited_nodes:
+            break
+        visited_nodes.add((map_id, node_id))
+
         hint = str(result.pop("inside_hint", "") or "").strip()
+        norm_hint = _norm_key(hint)
+        if norm_hint and norm_hint in visited_hints:
+            hint = ""
+        elif norm_hint:
+            visited_hints.add(norm_hint)
+
         children = _mapspace.children_by_anchor(compiled).get((map_id, node_id))
         if not children:
             if not hint:
                 break
-            # The scene wants a spot inside a place with no interior map:
-            # expand it now, requiring that spot to exist on the new map.
             node = _mapspace.node_index(compiled).get(node_id)
             if not _maps_expand.is_expandable(compiled, map_id, node):
                 break
             try:
-                bundle = await builder.expand_node(
-                    world_id, map_id, node_id, must_include=hint)
+                bundle = await _call_builder_expand(
+                    builder, world_id, map_id, node_id,
+                    must_include=hint, compiled=compiled, persist=persist)
             except Exception:
                 logger.exception(
                     "start descent: interior expansion failed for %s", node_id)
                 break
             record = bundle["map"]
             compiled.setdefault("maps", {})[record["map_id"]] = record
-            compiled.setdefault("connections", []).extend(
-                bundle.get("connections") or [])
+            existing_conns = compiled.setdefault("connections", [])
+            seen_conn = {
+                tuple(sorted(_mapspace.conn_endpoints(c)))
+                for c in existing_conns if isinstance(c, dict)
+                and any(_mapspace.conn_endpoints(c))
+            }
+            for c in (bundle.get("connections") or []):
+                if not isinstance(c, dict):
+                    continue
+                eps = _mapspace.conn_endpoints(c)
+                if not any(eps):
+                    existing_conns.append(c)
+                    continue
+                ckey = tuple(sorted(eps))
+                if ckey not in seen_conn:
+                    seen_conn.add(ckey)
+                    existing_conns.append(c)
             compiled.pop("_node_by_id", None)
             children = [record["map_id"]]
             result["world_modified"] = True
@@ -664,8 +893,9 @@ async def _descend_start_location(builder, world_id: str, compiled: dict,
         if sub is None or sub.get("exterior"):
             break
         if sub.get("no_match"):
-            grown = await builder.grow_child_map(
-                world_id, child_id, sub.get("wanted") or hint or preference)
+            grown = await _call_builder_grow(
+                builder, world_id, child_id, sub.get("wanted") or hint or preference,
+                compiled=compiled, persist=persist)
             node = (grown or {}).get("node")
             if node and node.get("name"):
                 child_map = _mapspace.get_map(compiled, child_id) or {}
@@ -674,23 +904,28 @@ async def _descend_start_location(builder, world_id: str, compiled: dict,
                     "name": node.get("name"),
                     "type": node.get("type", "location"),
                     "description": node.get("description", ""),
-                    "region": "",
+                    "region": _find_node_region(node.get("id"), compiled),
                     "map_id": child_id,
                     "map_label": child_map.get("label", child_id),
                     "generated": True,
                 }
                 if grown.get("created"):
                     result["world_modified"] = True
-                    compiled = builder.compile_world(builder.load_world(world_id))
+                    if persist:
+                        compiled = builder.compile_world(builder.load_world(world_id))
             else:
-                sub = await llm_pick_start_location(
-                    compiled, sub_candidates, preference, llm,
-                    inside_of=result, scene_hint=hint)
-                if sub is None or sub.get("exterior"):
+                fb_id = str(sub.get("fallback_node_id") or "").strip()
+                fb = next((c for c in sub_candidates if c.get("node_id") == fb_id), None)
+                sub = dict(fb or _best_fallback_candidate(sub_candidates, hint or preference) or {})
+                if not sub:
                     break
+        sub_hint = _norm_key(sub.get("inside_hint", ""))
+        if sub_hint and sub_hint in visited_hints:
+            sub.pop("inside_hint", None)
         if result.pop("world_modified", False):
             sub["world_modified"] = True
-        ancestors.append(node_id)
+        if node_id not in ancestors:
+            ancestors.append(node_id)
         result = sub
     if ancestors:
         result["ancestor_node_ids"] = ancestors
@@ -698,19 +933,22 @@ async def _descend_start_location(builder, world_id: str, compiled: dict,
 
 
 async def author_location(builder, world_id: str, description: str,
-                          anchor_node_id: str = None) -> dict | None:
-    """Author a brand-new named location matching a free-text description
-    onto one of the world's unnamed map positions (one full-attention
-    call) — used when the story needs a place that doesn't exist yet
-    (e.g. a teleport to a named-but-unmapped destination).
-    ``anchor_node_id`` (the player's current node) makes the placement
-    spatially aware: slots are offered nearest-first so a place described
-    relative to here lands nearby. Returns the candidate-shaped entry
-    (node_id, map_id, ...) or None when no slot fits or the call fails."""
+                          anchor_node_id: str = None,
+                          world_data: dict = None, persist: bool = True) -> dict | None:
+    """Author a brand-new named location matching a free-text description.
+
+    When ``persist=False``, updates ``world_data`` (or a copy of compiled) in
+    memory instead of mutating the shared world template.
+    """
     services = builder.services
     if not services.llm or services.llm.mode == "mock":
         return None
-    compiled = services.compiled.load(world_id)
+    if world_data is not None:
+        compiled = world_data
+    elif persist:
+        compiled = services.compiled.load(world_id)
+    else:
+        compiled = copy.deepcopy(services.compiled.load(world_id))
     try:
         authored = await generate_start_location(
             compiled, description, description, services.llm,
@@ -721,11 +959,18 @@ async def author_location(builder, world_id: str, description: str,
     if not authored:
         return None
     if authored.get("belongs_inside"):
-        # Cross-boundary redirect: the place lives inside an existing
-        # site, not on the overworld — the caller grows that interior.
         return {"belongs_inside": authored["belongs_inside"]}
-    result = _persist_generated_start(builder, world_id, authored)
-    services.compiled.invalidate(world_id)
+    if authored.get("belongs_outside"):
+        return {"belongs_outside": True}
+    if authored.get("matched_existing"):
+        return authored
+    if persist:
+        result = _persist_generated_start(builder, world_id, authored)
+        services.compiled.invalidate(world_id)
+    else:
+        result = _apply_generated_start_in_memory(builder, compiled, authored)
+        result["world_modified"] = True
+        result["_draft_world_data"] = compiled
     return result
 
 

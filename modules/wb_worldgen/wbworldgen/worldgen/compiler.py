@@ -95,7 +95,7 @@ def merge_geography_steps(steps_data: dict) -> dict:
 
         def _add_location(name: str, category: str, description: str = "",
                           environment: str = "", part_of: str = "",
-                          relation: str = ""):
+                          relation: str = "", compound: str = ""):
             name = (name or "").strip()
             if not name:
                 return
@@ -110,12 +110,26 @@ def merge_geography_steps(steps_data: dict) -> dict:
             }
             if environment:
                 loc["environment"] = environment
+            if compound:
+                loc["compound"] = str(compound).strip()
             if part_of and _norm_name(part_of) == key:
                 part_of = ""  # a place is never anchored to itself
             if part_of:
                 loc["part_of"] = part_of
-                loc["relation"] = relation if relation in ("adjacent", "inside") else "adjacent"
+                loc["relation"] = relation if relation in ("adjacent", "inside", "near", "separate") else "adjacent"
             named_locations.append(loc)
+
+        def _unpack_entry(entry, default_desc: str = "",
+                          default_part_of: str = "",
+                          default_relation: str = "adjacent") -> tuple:
+            if isinstance(entry, dict):
+                nm = str(entry.get("name", "") or "").strip()
+                desc = str(entry.get("description", "") or "").strip() or default_desc
+                po = str(entry.get("part_of", "") or "").strip() or default_part_of
+                rel = str(entry.get("relation", "") or "").strip() or default_relation
+                cmp_name = str(entry.get("compound", "") or "").strip()
+                return nm, desc, po, rel, cmp_name
+            return str(entry or "").strip(), default_desc, default_part_of, default_relation, ""
 
         def _in_region(entry):
             # Tolerant join: region references resolve through the area list
@@ -167,21 +181,29 @@ def merge_geography_steps(steps_data: dict) -> dict:
                 # keeps its settlements beside that landmark, not merely
                 # somewhere in the same area.
                 _area, f_anchor = resolve_region(faction.get("region", ""))
+                f_part = str(faction.get("part_of", "") or "").strip() or f_anchor
+                f_rel = str(faction.get("relation", "") or "").strip() or "adjacent"
+                resolved_seat = ""
                 for settlement in faction.get("settlements", []):
-                    # No placeholder description: a non-empty description here
-                    # would be bound onto the map node and make the node_descriptions
-                    # enrichment step treat it as already-described, permanently
-                    # skipping the real flavor text it's supposed to generate.
-                    _add_location(settlement, "settlement", "",
-                                  part_of=f_anchor, relation="adjacent")
-                seat = next((s.strip() for s in faction.get("settlements", [])
-                             if s and s.strip()), "")
+                    sname, sdesc, spart, srel, scmp = _unpack_entry(settlement, "", f_part, f_rel)
+                    if not resolved_seat and sname:
+                        resolved_seat = sname
+                    # Keep description empty for bare strings so node_descriptions enriches it.
+                    _add_location(sname, "settlement", sdesc,
+                                  part_of=spart, relation=srel, compound=scmp)
+                seat = resolved_seat or f_part
                 for slm in faction.get("significant_landmarks", []):
-                    society_lm_names.append(slm)
-                    # A group's landmarks belong with the group: anchor them
-                    # beside its first settlement so they stay together.
-                    _add_location(slm, "landmark", "", part_of=seat,
-                                  relation="adjacent")
+                    lname, ldesc, lpart, lrel, lcmp = _unpack_entry(slm, "", seat, "adjacent")
+                    if lname:
+                        society_lm_names.append(lname)
+                        _add_location(lname, "landmark", ldesc, part_of=lpart,
+                                      relation=lrel, compound=lcmp)
+                for cloc in faction.get("compound_locations", []) or []:
+                    cname, cdesc, cpart, crel, ccmp = _unpack_entry(cloc, "", seat, "adjacent")
+                    if cname:
+                        society_lm_names.append(cname)
+                        _add_location(cname, "landmark", cdesc, part_of=cpart,
+                                      relation=crel, compound=ccmp)
 
         merged_regions.append({
             "name": rname,
@@ -235,7 +257,8 @@ def collect_scope_content(steps_data: dict) -> dict:
 
     def _add_location(scope: dict, name: str, category: str,
                       description: str = "", environment: str = "",
-                      region: str = "", part_of: str = "", relation: str = ""):
+                      region: str = "", part_of: str = "", relation: str = "",
+                      compound: str = ""):
         name = (name or "").strip()
         if not name or _norm_name(name) in scope["_seen"]:
             return
@@ -245,12 +268,26 @@ def collect_scope_content(steps_data: dict) -> dict:
             loc["environment"] = environment
         if region:
             loc["region"] = region
+        if compound:
+            loc["compound"] = str(compound).strip()
         if part_of and _norm_name(part_of) == _norm_name(name):
             part_of = ""  # a place is never anchored to itself
         if part_of:
             loc["part_of"] = part_of
-            loc["relation"] = relation if relation in ("adjacent", "inside") else "adjacent"
+            loc["relation"] = relation if relation in ("adjacent", "inside", "near", "separate") else "adjacent"
         scope["named_locations"].append(loc)
+
+    def _unpack_entry(entry, default_desc: str = "",
+                      default_part_of: str = "",
+                      default_relation: str = "adjacent") -> tuple:
+        if isinstance(entry, dict):
+            nm = str(entry.get("name", "") or "").strip()
+            desc = str(entry.get("description", "") or "").strip() or default_desc
+            po = str(entry.get("part_of", "") or "").strip() or default_part_of
+            rel = str(entry.get("relation", "") or "").strip() or default_relation
+            cmp_name = str(entry.get("compound", "") or "").strip()
+            return nm, desc, po, rel, cmp_name
+        return str(entry or "").strip(), default_desc, default_part_of, default_relation, ""
 
     def _resolved(scope_label: str, region_raw: str) -> tuple:
         """(region, anchor) for one entry: root-map references resolve through
@@ -290,18 +327,30 @@ def collect_scope_content(steps_data: dict) -> dict:
         # its settlements beside that landmark, not merely in the same area.
         region, f_anchor = _resolved(faction.get("scope", ""),
                                      faction.get("region") or "")
+        f_part = str(faction.get("part_of", "") or "").strip() or f_anchor
+        f_rel = str(faction.get("relation", "") or "").strip() or "adjacent"
+        resolved_seat = ""
         for settlement in faction.get("settlements", []) or []:
-            _add_location(scope, settlement, "settlement", "", region=region,
-                          part_of=f_anchor, relation="adjacent")
-        seat = next((s.strip() for s in faction.get("settlements", []) or []
-                     if s and s.strip()), "")
+            sname, sdesc, spart, srel, scmp = _unpack_entry(settlement, "", f_part, f_rel)
+            if not resolved_seat and sname:
+                resolved_seat = sname
+            _add_location(scope, sname, "settlement", sdesc, region=region,
+                          part_of=spart, relation=srel, compound=scmp)
+        seat = resolved_seat or f_part
         for slm in faction.get("significant_landmarks", []) or []:
-            scope["landmarks"].append({"name": slm, "type": "landmark",
-                                       "description": "", "environment": ""})
-            # A group's landmarks belong with the group: anchor them beside
-            # its first settlement so they stay together on the map.
-            _add_location(scope, slm, "landmark", "", region=region,
-                          part_of=seat, relation="adjacent")
+            lname, ldesc, lpart, lrel, lcmp = _unpack_entry(slm, "", seat, "adjacent")
+            if lname:
+                scope["landmarks"].append({"name": lname, "type": "landmark",
+                                           "description": ldesc, "environment": ""})
+                _add_location(scope, lname, "landmark", ldesc, region=region,
+                              part_of=lpart, relation=lrel, compound=lcmp)
+        for cloc in faction.get("compound_locations", []) or []:
+            cname, cdesc, cpart, crel, ccmp = _unpack_entry(cloc, "", seat, "adjacent")
+            if cname:
+                scope["landmarks"].append({"name": cname, "type": "landmark",
+                                           "description": cdesc, "environment": ""})
+                _add_location(scope, cname, "landmark", cdesc, region=region,
+                              part_of=cpart, relation=crel, compound=ccmp)
 
     for scope in scopes.values():
         scope.pop("_seen", None)

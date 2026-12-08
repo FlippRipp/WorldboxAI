@@ -79,6 +79,14 @@ async def on_mutate_state(mutation: dict, state: dict, sdk) -> dict | None:
         minutes_elapsed = 0
     if minutes_elapsed < 0:
         minutes_elapsed = 0
+    wbg_data = (state.get("module_data") or {}).get("wb_worldgen") or {}
+    if wbg_data.get("last_travel_turn") == state.get("turn"):
+        try:
+            travel_delta = int(wbg_data.get("last_travel_minutes_delta") or 0)
+        except (TypeError, ValueError):
+            travel_delta = 0
+        if travel_delta > minutes_elapsed:
+            minutes_elapsed = travel_delta
 
     days_per_month = config.get("days_per_month", 30)
     months_per_year = config.get("months_per_year", 12)

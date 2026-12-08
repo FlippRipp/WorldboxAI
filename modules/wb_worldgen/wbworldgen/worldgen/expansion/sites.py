@@ -15,6 +15,7 @@ movement and enrichment are untouched by construction.
 import logging
 
 from wbworldgen.worldgen.generation.llm import json_retry_completion
+from wbworldgen.worldgen.services import resolve_worldgen_model
 from wbworldgen.worldgen.enrichment.context import build_enrichment_context, collect_nodes_by_layer
 
 logger = logging.getLogger(__name__)
@@ -53,8 +54,6 @@ def site_world_entries(parent_node_id: str, site: dict) -> list[dict]:
         text = f"Place in {parent_name}: {sub['name']} ({sub.get('type', 'place')})"
         if sub.get("description"):
             text += f". {sub['description']}"
-        if sub.get("additional_details"):
-            text += f" Storyteller notes: {sub['additional_details']}"
         entries.append({
             "text": text,
             "source_type": "site_node",
@@ -245,8 +244,8 @@ Output ONLY valid JSON:
                 return await json_retry_completion(
                     self._llm,
                     messages=messages,
-                    model=self._llm.reader_model,
-                    temperature=services.temperature or 0.9,
+                    model=resolve_worldgen_model(services),
+                    temperature=services.temperature if services.temperature is not None else 0.9,
                     inspector_ctx={"call_type": "world_build", "step": "site:expand"},
                     step_label=f"site:expand:{node_id}",
                     retry_attempts=services.json_retry_attempts,

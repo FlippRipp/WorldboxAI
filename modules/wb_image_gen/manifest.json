@@ -5,11 +5,12 @@
   "icon": "🎨",
   "description": "Illustrates the story with Novita AI or a local SD WebUI (Forge Neo — SDXL-class, Flux, Anima). Auto-generates every N turns, or on demand with /image. Configure provider, model, prompts, and LoRAs (Civitai + Hugging Face) in the Image Studio main-menu entry.",
   "dependencies": [],
+  "optional_dependencies": ["wb_worldgen"],
   "consumes": {
-    "state": ["turn", "history", "chat_messages", "world_id", "last_input_text", "active_save_id", "characters"],
-    "module_data": ["wb_npc_system"],
+    "state": ["turn", "history", "chat_messages", "world_id", "last_input_text", "active_save_id", "characters", "player_location_node_id", "player_location_region", "player_location_map_id", "revealed_node_ids"],
+    "module_data": ["wb_npc_system", "wb_worldgen", "wb_time_tracker"],
     "module_configs": [],
-    "world_data": false
+    "world_data": true
   },
   "produces": {
     "module_data": true,

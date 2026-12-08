@@ -1215,9 +1215,12 @@ async def rag_debug_query(request: RagDebugRequest):
     world_query = query
     world_entries = []
     if engine.memory.has_world_index():
+        from backend.engine import world_shared as _ws
+        loc_info = _ws.current_location_info(session_manager.state)
         location_hints = " ".join(filter(None, [
-            session_manager.state.get("player_location_region", ""),
-            session_manager.state.get("player_location_layer_id", ""),
+            loc_info.get("node_name", ""),
+            loc_info.get("map_label", ""),
+            loc_info.get("region", "") or session_manager.state.get("player_location_region", ""),
         ]))
         if location_hints:
             world_query = f"{query} {location_hints}".strip()
@@ -2256,6 +2259,11 @@ async def session_reveal_node(request: RevealNodeRequest):
     if request.node_id not in revealed:
         revealed.append(request.node_id)
     session_manager.state["revealed_node_ids"] = revealed
+    if session_manager.active_save_id:
+        session_manager.save_manager.update_metadata(
+            session_manager.active_save_id,
+            {"revealed_node_ids": revealed},
+        )
     return {"revealed_node_ids": revealed}
 
 
@@ -2703,6 +2711,12 @@ async def websocket_endpoint(websocket: WebSocket):
             session_manager.save_manager.save_turn(
                 session_manager.active_save_id, state, state.get("turn", 0)
             )
+            swipe_manifest = session_manager.save_manager.load_swipe_manifest(session_manager.active_save_id)
+            if swipe_manifest and swipe_manifest.get("turn") == state.get("turn", 0):
+                active_idx = swipe_manifest.get("active", 0)
+                active_zip = session_manager.save_manager._swipes_dir(session_manager.active_save_id) / f"v{active_idx}.zip"
+                if active_zip.exists():
+                    session_manager.save_manager._zip_full_workspace(session_manager.active_save_id, active_zip)
             # Command output never enters the transcript, so state replay can't
             # resurface it — queue it if the client is gone. Button-driven
             # commands skip the popup on success: the widget shows the outcome.

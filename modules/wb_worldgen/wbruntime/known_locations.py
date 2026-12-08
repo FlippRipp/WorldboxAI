@@ -107,9 +107,11 @@ async def _decide_batch(llm, header: str, batch: list[dict]) -> list[str]:
         imp = c.get("importance")
         imp_txt = f", importance {imp}/10" if isinstance(imp, (int, float)) else ""
         region_txt = f", {c['region']}" if c.get("region") else ""
+        detail_txt = (f" [Storyteller note — check for Secret/hidden status: {c['storyteller_details']}]"
+                      if c.get("storyteller_details") else "")
         lines.append(
             f"- {c['id']}: {c['name']} ({c['type']}{region_txt}{imp_txt}, "
-            f"on map {c['map_label']}) — {c['description']}"
+            f"on map {c['map_label']}) — {c['description']}{detail_txt}"
         )
     user = (
         header
@@ -119,16 +121,19 @@ async def _decide_batch(llm, header: str, batch: list[dict]) -> list[str]:
         "a valid answer."
     )
     try:
+        from wbworldgen.worldgen.generation.llm import parse_json_object
+        from wbworldgen.worldgen.services import resolve_worldgen_model
+        model = resolve_worldgen_model(llm)
         content = await llm.simple_completion(
             messages=[
                 {"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": user},
             ],
-            model=llm.reader_model,
+            model=model,
             response_format={"type": "json_object"},
             inspector_ctx={"call_type": "reader", "step": "intro:known_locations"},
         )
-        ids = json.loads(content).get("known_node_ids", [])
+        ids = parse_json_object(content).get("known_node_ids", [])
         valid = {c["id"] for c in batch}
         return [nid for nid in ids if isinstance(nid, str) and nid in valid]
     except Exception as e:

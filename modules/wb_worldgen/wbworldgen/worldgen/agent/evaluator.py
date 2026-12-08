@@ -16,12 +16,9 @@ import logging
 from wbworldgen.worldgen import mapspace as _ms
 from wbworldgen.worldgen.agent.lints import lint_world
 from wbworldgen.worldgen.generation.llm import json_retry_completion
+from wbworldgen.worldgen.services import resolve_worldgen_model
 
 logger = logging.getLogger(__name__)
-
-#: Highest-importance named nodes quoted per map in the critique excerpt
-#: (structural budget, P9 — never a character cap).
-_EXCERPT_NODES_PER_MAP = 12
 
 
 def finding_key(source: str, kind: str, map_id=None, node_id=None) -> str:
@@ -61,9 +58,7 @@ def _lint_findings(lint_report: dict) -> list:
 
 
 def _content_excerpts(compiled: dict) -> str:
-    """Structural excerpt of the built content: the codex (reference lore
-    the content must not contradict), then per map its own description
-    plus the highest-importance named nodes with their content."""
+    """Full structural listing of all built named content across maps (no node caps)."""
     from wbworldgen.worldgen.codex import render_excerpt
 
     lines = []
@@ -79,24 +74,19 @@ def _content_excerpts(compiled: dict) -> str:
                      f"{len(named)} named.")
         if rec.get("description"):
             lines.append(f"  Map description: {rec['description']}")
-        for n in named[:_EXCERPT_NODES_PER_MAP]:
-            lines.append(f"  - {n['name']} ({n.get('type', 'place')}, "
-                         f"importance {n.get('importance', 0)})")
+        for n in named:
+            meta = f"{n.get('type', 'place')}, importance {n.get('importance', 0)}"
+            if n.get("region"):
+                meta += f", region: {n['region']}"
+            if n.get("part_of"):
+                meta += f", part_of: {n['part_of']}"
+            lines.append(f"  - {n['name']} ({meta})")
             if n.get("label_description"):
                 lines.append(f"    label: {n['label_description']}")
             if n.get("description"):
                 lines.append(f"    description: {n['description']}")
             if n.get("additional_details"):
                 lines.append(f"    storyteller details: {n['additional_details']}")
-        if len(named) > _EXCERPT_NODES_PER_MAP:
-            # An unmarked cutoff reads as missing content: the Ecstasy Veil
-            # live run's critique flagged "20 claimed, only 12 listed" as a
-            # blocking finding off exactly this truncation.
-            lines.append(
-                f"  (excerpt truncated: the {_EXCERPT_NODES_PER_MAP} "
-                f"highest-importance of {len(named)} named locations are "
-                f"shown — the other {len(named) - _EXCERPT_NODES_PER_MAP} "
-                "exist and are simply not excerpted)")
     return "\n".join(lines)
 
 
@@ -113,23 +103,19 @@ async def generate_critique(services, rules: dict, lore: dict, lint_report: dict
     change_request = str(change_request or "").strip()
     system = (
         "You are the quality evaluator for an AI-built game world. Judge the "
-        "built content ONLY against the world's own rules and internal "
-        "coherence — never against your taste. Flag rule violations, "
-        "contradictions between locations, content that ignores the world's "
-        "premise, and tonal breaks the rules forbid. Do NOT flag style, "
-        "prose quality, or things the rules are silent on. An empty findings "
-        "list is the normal outcome for a sound world.\n"
+        "built content ONLY against the world's own rules, internal spatial "
+        "coherence (e.g. related compound buildings like a school and its gym "
+        "belonging in the same area/compound rather than scattered), and intentional "
+        "location design — never against arbitrary taste. Flag rule violations, "
+        "contradictions between locations, scattered related venues, filler bloat, "
+        "content that ignores the world's premise, and tonal breaks the rules "
+        "forbid. Do NOT flag prose style. An empty findings list is the normal "
+        "outcome for a sound world.\n"
         + ("The user relaunched this finished world with a change request "
            "(quoted below); it is part of the rubric. Flag a 'problem' "
-           "finding (kind 'change_request') when the shown content gives no "
-           "sign the request was addressed — but judge only what the excerpt "
-           "can show, and treat requests about things the excerpt cannot "
-           "show as addressed.\n" if change_request else "")
-        + "The content is an EXCERPT — per-map location lists are truncated "
-        "to the highest-importance entries (marked when so). Judge only "
-        "what is shown; never flag counts, completeness, or absences "
-        "inferred from the excerpt's own bounds.\n\n"
-        "Severity: 'problem' = violates a rule or breaks coherence (blocks "
+           "finding (kind 'change_request') when the content gives no sign "
+           "the request was addressed.\n" if change_request else "")
+        + "\nSeverity: 'problem' = violates a rule or breaks coherence (blocks "
         "completion); 'nit' = worth noting, does not block.\n"
         "Output ONLY valid JSON: {\"findings\": [{\"kind\": \"short_slug\", "
         "\"severity\": \"problem\"|\"nit\", \"map_id\": \"...\"|null, "
@@ -155,7 +141,7 @@ Evaluate the content against the rules. Output ONLY the JSON object."""
         services.llm,
         messages=[{"role": "system", "content": system},
                   {"role": "user", "content": user_msg}],
-        model=services.llm.storyteller_model,
+        model=resolve_worldgen_model(services),
         temperature=0.3,
         inspector_ctx={"call_type": "world_build", "step": "agent:evaluate"},
         step_label="agent:evaluate",

@@ -3,9 +3,10 @@
   "name": "Time Tracker",
   "version": "1.0.0",
   "dependencies": [],
+  "optional_dependencies": ["wb_worldgen"],
   "consumes": {
     "state": ["turn", "history"],
-    "module_data": [],
+    "module_data": ["wb_worldgen"],
     "module_configs": [],
     "world_data": false
   },

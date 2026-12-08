@@ -379,11 +379,10 @@ def test_build_world_entries_v2_maps_nodes_and_connections(tmp_path):
     assert root_node["region"] == flat_node["region"] == "Emberhold"
 
     # Non-root maps use the bracketed map label, with the label as region.
-    # additional_details ride the entry as appended storyteller notes.
+    # Public RAG keeps secret/storyteller notes isolated in <storyteller_notes>.
     sub_node = by_key[("node", "u1")]
-    assert sub_node["text"] == ("Location [The Underdark]: Gloomvault (city). "
-                                "A fungal city. Storyteller notes: Secret: "
-                                "the spore-priests rule it.")
+    assert sub_node["text"] == "Location [The Underdark]: Gloomvault (city). A fungal city."
+    assert "Storyteller notes:" not in sub_node["text"]
     assert sub_node["region"] == "The Underdark"
 
     conn = by_key[("connection", "c1")]

@@ -28,11 +28,12 @@ export default function StorytellerStart({ selected, onSelect, scenarioSelected 
 
   const activeWorldId = selected && selected.type === 'world' ? selected.id : null;
 
-  // If the host switched to another source (e.g. a scenario), drop local UI.
+  // If the host switched worlds or away from worlds, clear stale startLocation.
   useEffect(() => {
+    setStartLocation(selected?.startLocation || null);
+    setPickError(null);
     if (!activeWorldId) {
       setStartPreference('');
-      setStartLocation(null);
     }
   }, [activeWorldId]);
 
@@ -50,8 +51,10 @@ export default function StorytellerStart({ selected, onSelect, scenarioSelected 
 
   const updatePreference = (value) => {
     setStartPreference(value);
+    setStartLocation(null);
+    setPickError(null);
     if (activeWorldId) {
-      onSelect({ type: 'world', id: activeWorldId, startPreference: value, startLocation, linkedScenarioId: linkedScenarioId(activeWorldId) });
+      onSelect({ type: 'world', id: activeWorldId, startPreference: value, startLocation: null, linkedScenarioId: linkedScenarioId(activeWorldId) });
     }
   };
 
@@ -111,7 +114,14 @@ export default function StorytellerStart({ selected, onSelect, scenarioSelected 
                 : 'border-gray-700 bg-gray-800 text-gray-400 hover:border-gray-600'
             }`}
           >
-            <span className="font-medium">{activeWorldId === w.id && '✓ '}{w.name}</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium">{activeWorldId === w.id && '✓ '}{w.name}</span>
+              {w.in_progress && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-900/50 border border-amber-700/60 text-amber-300 text-[10px] shrink-0">
+                  In progress
+                </span>
+              )}
+            </div>
             <p className="text-xs text-gray-500 mt-0.5 truncate">{(w.seed_prompt || '').substring(0, 60)}</p>
           </button>
         ))}

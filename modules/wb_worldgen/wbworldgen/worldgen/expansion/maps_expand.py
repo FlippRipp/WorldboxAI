@@ -26,8 +26,9 @@ import hashlib
 import logging
 import re
 
-from wbworldgen.mapmodel import grow_position
+from wbworldgen.mapmodel import grow_position, join_key
 from wbworldgen.worldgen.generation.llm import json_retry_completion
+from wbworldgen.worldgen.services import resolve_worldgen_model
 from wbworldgen.worldgen.generation.abstract_graph import (
     MAX_PLANE_NODES, MAX_ROOT_NODES, ensure_crossing_nodes,
     layout_abstract_graph, mock_abstract_parsed, normalize_abstract_graph)
@@ -46,6 +47,24 @@ def child_map_id(parent_map_id: str, node_id: str) -> str:
     """Deterministic child map id for an anchor position."""
     digest = hashlib.sha1(f"{parent_map_id}/{node_id}".encode("utf-8")).hexdigest()
     return f"m_{digest[:8]}"
+
+
+def _matches_location_name(target: str, existing_names: list[str]) -> bool:
+    """Fuzzy/join_key match so e.g. 'the bridge' matches 'Main Bridge'."""
+    t_key = join_key(target)
+    if not t_key:
+        return True
+    t_tokens = set(t_key.split())
+    for ex in existing_names:
+        e_key = join_key(ex)
+        if not e_key:
+            continue
+        if e_key == t_key:
+            return True
+        e_tokens = set(e_key.split())
+        if t_tokens and (t_tokens <= e_tokens or e_tokens <= t_tokens):
+            return True
+    return False
 
 
 def _steering_note_block(user_note: str) -> str:
@@ -152,8 +171,6 @@ def map_world_entries(map_record: dict, connections: list = None,
         if not node.get("name") or not node.get("description"):
             continue
         text = f"Location [{label}]: {node['name']} ({node.get('type', 'location')}). {node['description']}"
-        if node.get("additional_details"):
-            text += f" Storyteller notes: {node['additional_details']}"
         entries.append({
             "text": text,
             "source_type": "node",
@@ -229,7 +246,7 @@ class MapExpansionEngine:
             if isinstance(c, dict) and str(c.get("name", "")).strip()
         ]
         mi = str(must_include or "").strip()
-        if mi and mi.lower() not in {c["name"].lower() for c in must_list}:
+        if mi and not _matches_location_name(mi, [c["name"] for c in must_list]):
             must_list.append({"name": mi, "description": ""})
 
         if not self._llm or self._llm.mode == "mock":
@@ -262,9 +279,9 @@ class MapExpansionEngine:
             # Contract, not a hope: any established place the LLM left out is
             # merged in, adjoining the entrance.
             locs = parsed.get("locations") if isinstance(parsed.get("locations"), list) else []
-            have = {str(l.get("name", "")).strip().lower()
-                    for l in locs if isinstance(l, dict)}
-            missing = [m for m in must_list if m["name"].lower() not in have]
+            have_names = [str(l.get("name", "")).strip()
+                          for l in locs if isinstance(l, dict) and l.get("name")]
+            missing = [m for m in must_list if not _matches_location_name(m["name"], have_names)]
             if missing:
                 entrance = next((str(l.get("name", "")).strip() for l in locs
                                  if isinstance(l, dict) and l.get("is_entrance")), "")
@@ -334,16 +351,19 @@ class MapExpansionEngine:
             return {"node": hit, "edges": edges, "created": False}
 
         by_name = {str(n.get("name", "")).strip().lower(): n for n in named}
-        existing_ref = str(parsed.get("existing", "")).strip().lower()
-        if existing_ref and existing_ref in by_name:
-            return _match(by_name[existing_ref])
+        by_key = {join_key(n.get("name", "")): n for n in named if join_key(n.get("name", ""))}
+        existing_ref = str(parsed.get("existing", "")).strip()
+        existing_key = join_key(existing_ref)
+        if existing_ref and (existing_ref.lower() in by_name or existing_key in by_key):
+            return _match(by_name.get(existing_ref.lower()) or by_key[existing_key])
 
         name = str(parsed.get("name", "")).strip()
         if not name:
             return None
-        if name.lower() in by_name:
+        name_key = join_key(name)
+        if name.lower() in by_name or (name_key and name_key in by_key):
             # The LLM authored a place that already exists — treat as a match.
-            return _match(by_name[name.lower()])
+            return _match(by_name.get(name.lower()) or by_key[name_key])
 
         # Anchors: the locations the new place adjoins. They both wire the
         # edges and position the node, so resolution failures fall back to
@@ -351,7 +371,8 @@ class MapExpansionEngine:
         raw_adjacent = parsed.get("adjacent") if isinstance(parsed.get("adjacent"), list) else []
         anchors = []
         for ref in raw_adjacent[:3]:
-            hit = by_name.get(str(ref).strip().lower())
+            ref_str = str(ref).strip()
+            hit = by_name.get(ref_str.lower()) or by_key.get(join_key(ref_str))
             if hit is not None and hit not in anchors:
                 anchors.append(hit)
         if not anchors and near_node is not None:
@@ -445,8 +466,8 @@ Output ONLY valid JSON:
                 return await json_retry_completion(
                     self._llm,
                     messages=messages,
-                    model=self._llm.reader_model,
-                    temperature=services.temperature or 0.9,
+                    model=resolve_worldgen_model(services),
+                    temperature=services.temperature if services.temperature is not None else 0.9,
                     inspector_ctx={"call_type": "world_build", "step": "map:grow"},
                     step_label=f"map:grow:{map_record.get('map_id', '')}",
                     retry_attempts=services.json_retry_attempts,
@@ -511,6 +532,7 @@ Output ONLY valid JSON:
                                 user_note: str = "") -> dict:
         services = self._services
         lore = compiled.get("lore", {}) or {}
+        rules = compiled.get("rules", {}) or {}
         name = lore.get("world_name") or "the world"
         note_block = _steering_note_block(user_note)
         system = services.prompts(
@@ -522,7 +544,7 @@ Output ONLY valid JSON:
         )
         user_msg = services.prompts(
             "map_root_user",
-            f"""World: {name} ({lore.get('genre', '')}, {lore.get('tone', '')})
+            f"""World: {name} ({rules.get('genre', '')}, {rules.get('tone', '')})
 World premise: {user_prompt}
 
 This world's whole playable space is ONE map at the "{level.get('level_type', 'interior')}" level:
@@ -551,12 +573,42 @@ Output ONLY valid JSON:
         return await json_retry_completion(
             self._llm,
             messages=messages,
-            model=self._llm.reader_model,
-            temperature=services.temperature or 0.9,
+            model=resolve_worldgen_model(services),
+            temperature=services.temperature if services.temperature is not None else 0.9,
             inspector_ctx={"call_type": "world_build", "step": "map:root"},
             step_label="map:root",
             retry_attempts=services.json_retry_attempts,
         )
+
+    async def expand_city_root(self, world_state: dict, locations: list = None,
+                               *, seed: int = None, minutes_per_leg: float = None) -> dict:
+        """Build an intentional semantics-first city root map (street fabric +
+        authored named locations + tight compound clustering)."""
+        from wbworldgen.worldgen.compiler import build_compiled_for_map
+        from wbworldgen.worldgen.generation.city_map import build_authored_city_map
+        compiled = build_compiled_for_map(world_state)
+        return build_authored_city_map({
+            "compiled_world": compiled,
+            "locations": locations,
+            "seed": seed,
+            "minutes_per_leg": minutes_per_leg,
+        })
+
+    async def expand_overworld_root(self, world_state: dict, locations: list = None,
+                                    *, terrain: dict = None, seed: int = None,
+                                    minutes_per_leg: float = None) -> dict:
+        """Build an intentional semantics-first overworld root map (terrain-
+        respecting overland roads + sea lanes + zero unnamed filler)."""
+        from wbworldgen.worldgen.compiler import build_compiled_for_map
+        from wbworldgen.worldgen.generation.overworld import build_authored_overworld_map
+        compiled = build_compiled_for_map(world_state)
+        return build_authored_overworld_map({
+            "compiled_world": compiled,
+            "locations": locations,
+            "terrain": terrain,
+            "seed": seed,
+            "minutes_per_leg": minutes_per_leg,
+        })
 
     # --- authored abstract root (map_style "abstract") ----------------------
 
@@ -895,8 +947,8 @@ Output ONLY valid JSON:
             return await json_retry_completion(
                 self._llm,
                 messages=messages,
-                model=self._llm.reader_model,
-                temperature=services.temperature or 0.9,
+                model=resolve_worldgen_model(services),
+                temperature=services.temperature if services.temperature is not None else 0.9,
                 inspector_ctx={"call_type": "world_build", "step": "map:abstract"},
                 step_label=step_label,
                 retry_attempts=services.json_retry_attempts,
@@ -939,6 +991,15 @@ Output ONLY valid JSON:
             "config": generated["config"],
             "schema": 2,
         }
+        if node.get("region"):
+            record.setdefault("config", {})["parent_region"] = node["region"]
+            for gn in record["nodes"]:
+                gn.setdefault("region", node["region"])
+        if level.get("minutes_per_leg"):
+            record.setdefault("config", {})["minutes_per_leg"] = level["minutes_per_leg"]
+        parent_rec = (compiled.get("maps") or {}).get(parent_map_id) or {}
+        if parent_rec.get("rules"):
+            record["rules"] = list(parent_rec["rules"])
 
         # Connections: the mandatory entrance plus any extra authored ways
         # out, resolved against the parent map's node names.
@@ -1024,12 +1085,13 @@ Output ONLY valid JSON:
         from wbworldgen.worldgen.generation.registry import get_generator
         node_id = node.get("id", "")
         map_id = child_map_id(parent_map_id, node_id)
-        # Child-scoped context: the world premise rides along for flavor; the
-        # parent's regions do not (a planet does not inherit the overworld's
-        # geography).
+        # Child-scoped context: the world premise and rules ride along for
+        # flavor; only parent regions are omitted when a world-scale child spawns.
+        parent_rec = (compiled.get("maps") or {}).get(parent_map_id) or {}
         scoped = {
             "generated_from": compiled.get("generated_from", ""),
             "lore": compiled.get("lore", {}) or {},
+            "rules": compiled.get("rules", {}) or {},
             "regions": {"regions": []},
         }
         seed = int(hashlib.sha1(map_id.encode("utf-8")).hexdigest()[:8], 16) or 1
@@ -1048,6 +1110,10 @@ Output ONLY valid JSON:
             raise ValueError(f"Procedural expansion for {node_id} produced no nodes")
         if terrain_meta:
             generated.setdefault("config", {})["terrain"] = terrain_meta
+        if node.get("region"):
+            generated.setdefault("config", {})["parent_region"] = node["region"]
+        if level.get("minutes_per_leg"):
+            generated.setdefault("config", {})["minutes_per_leg"] = level["minutes_per_leg"]
 
         record = {
             "map_id": map_id,
@@ -1063,6 +1129,8 @@ Output ONLY valid JSON:
             "config": generated.get("config", {}),
             "schema": 2,
         }
+        if parent_rec.get("rules"):
+            record["rules"] = list(parent_rec["rules"])
         # Optional geometry extras — carried by reference when present.
         for key in ("regions", "roads"):
             if generated.get(key):
@@ -1299,8 +1367,8 @@ Output ONLY valid JSON:
                 return await json_retry_completion(
                     self._llm,
                     messages=messages,
-                    model=self._llm.reader_model,
-                    temperature=services.temperature or 0.9,
+                    model=resolve_worldgen_model(services),
+                    temperature=services.temperature if services.temperature is not None else 0.9,
                     inspector_ctx={"call_type": "world_build", "step": "map:expand"},
                     step_label=f"map:expand:{node_id}",
                     retry_attempts=services.json_retry_attempts,

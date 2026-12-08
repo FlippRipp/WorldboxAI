@@ -279,6 +279,12 @@ class ModuleRegistry:
                     state[module_id] = "skipped"
                     return False
 
+            # Optional dependencies influence ordering when present without failing
+            # load if absent, skipped, or mutually optional.
+            for opt_dep in candidates[module_id]["manifest"].get("optional_dependencies", []):
+                if opt_dep in candidates and opt_dep not in stack and state.get(opt_dep) is None:
+                    visit(opt_dep, stack + [module_id])
+
             state[module_id] = "loaded"
             ordered.append(candidates[module_id])
             return True
@@ -396,6 +402,10 @@ class ModuleRegistry:
         dependencies = manifest.get("dependencies", [])
         if not isinstance(dependencies, list) or any(not isinstance(dep, str) for dep in dependencies):
             raise ManifestValidationError("dependencies must be a list of module id strings.")
+
+        opt_deps = manifest.get("optional_dependencies", [])
+        if not isinstance(opt_deps, list) or any(not isinstance(dep, str) for dep in opt_deps):
+            raise ManifestValidationError("optional_dependencies must be a list of module id strings.")
 
         settings_schema = manifest.get("settings_schema", {})
         if not isinstance(settings_schema, dict):

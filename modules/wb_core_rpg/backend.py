@@ -716,7 +716,7 @@ async def _assess_action(input_text: str, char: Character, config: dict, sdk, mo
 
     scenario_section = _scenario_context_section(state)
     protagonist_section = _protagonist_context_section(state)
-    world_section = _world_context_section(world_data)
+    world_section = _world_context_section(world_data, state=state)
 
     story_section = ""
     if recent_story:
@@ -1127,7 +1127,7 @@ def _protagonist_context_section(state: dict | None) -> str:
     return "<protagonist>\n" + "\n".join(lines) + "\n</protagonist>\n\n"
 
 
-def _world_context_section(world_data: dict | None) -> str:
+def _world_context_section(world_data: dict | None, state: dict | None = None) -> str:
     world_lines = []
     if world_data:
         rules = world_data.get("rules", {})
@@ -1139,6 +1139,23 @@ def _world_context_section(world_data: dict | None) -> str:
             world_lines.append(f"Tone: {rules.get('tone', 'Neutral')}")
         if lore.get("premise"):
             world_lines.append(f"Premise: {lore['premise']}")
+    if isinstance(state, dict):
+        from backend.engine import world_shared as _world_shared
+        wsum = _world_shared.world_summary_for_jev(state)
+        if wsum.get("node_name"):
+            loc_str = wsum["node_name"]
+            if wsum.get("map_label"):
+                loc_str += f" ({wsum['map_label']})"
+            if wsum.get("region"):
+                loc_str += f", {wsum['region']}"
+            world_lines.append(f"Current location: {loc_str}")
+        if wsum.get("node_description"):
+            world_lines.append(f"Location setting: {wsum['node_description']}")
+        if wsum.get("terrain") or wsum.get("climate"):
+            world_lines.append(
+                f"Terrain/Climate: {', '.join(filter(None, [wsum.get('terrain'), wsum.get('climate')]))}")
+        if wsum.get("map_rules"):
+            world_lines.append(f"Local map rules: {wsum['map_rules']}")
     if world_lines:
         return "<world_context>\nWorld context:\n" + "\n".join(world_lines) + "\n</world_context>\n\n"
     return ""

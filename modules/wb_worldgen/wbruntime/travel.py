@@ -14,8 +14,11 @@ for every waypoint actually passed. ``world.travel_minutes_per_edge`` 0 and
 ``config.instant_travel`` maps keep their instant semantics.
 """
 
+import copy
 import hashlib
 import heapq
+import inspect
+import re
 
 from . import backfill as _backfill_rt
 from . import routing as _routing
@@ -31,12 +34,40 @@ from .worldspace import (
     get_map,
     get_site_position,
     get_travel,
+    load_world_shared as _world_shared,
     map_edges,
     map_of_node,
     node_index,
     node_needs_detail,
     player_map_id,
 )
+
+
+def _clone_world_data(wd: dict | None) -> dict | None:
+    if not isinstance(wd, dict):
+        return wd
+    return {
+        k: copy.deepcopy(v)
+        for k, v in wd.items()
+        if not str(k).startswith("_")
+    }
+
+
+async def _call_save_only(fn, *args, world_data: dict | None = None, **kwargs):
+    """Invoke a facade coroutine passing ``world_data`` & ``persist=False`` when
+    supported, staying compatible with monkeypatched test stubs."""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        call_kw = dict(kwargs)
+        if has_var_kw or "world_data" in params:
+            call_kw["world_data"] = _clone_world_data(world_data)
+        if has_var_kw or "persist" in params:
+            call_kw["persist"] = False
+        return await fn(*args, **call_kw)
+    except (ValueError, TypeError):
+        return await fn(*args, **kwargs)
 
 
 def weighted_adjacency(world_data: dict, map_id: str = None) -> dict:
@@ -122,7 +153,13 @@ def journey_progress(travel: dict) -> dict:
     itinerary = travel.get("itinerary") or {}
     ee_total = itinerary.get("ee_total", 0.0)
     fraction = min(1.0, minutes / eta)
-    position = _routing.advance_position(itinerary, ee_total * fraction)
+    if itinerary.get("has_explicit_minutes"):
+        position = _routing.advance_position_by_minutes(
+            itinerary, minutes,
+            fallback_minutes_per_leg=float(travel.get("fallback_minutes_per_leg", 60.0) or 60.0),
+        )
+    else:
+        position = _routing.advance_position(itinerary, ee_total * fraction)
     return {
         "eta_minutes": eta,
         "minutes_traveled": minutes,
@@ -130,6 +167,21 @@ def journey_progress(travel: dict) -> dict:
         "fraction": fraction,
         "position": position,
     }
+
+
+def _itinerary_explicit_minutes(itinerary: dict, fallback_pace: float) -> float:
+    total = 0.0
+    for seg in itinerary.get("segments") or []:
+        if seg.get("kind") == "connection":
+            m = seg.get("minutes")
+            total += float(m) if m is not None else float(seg.get("ee", 0.0)) * fallback_pace
+        else:
+            leg_ee = seg.get("leg_ee") or []
+            leg_min = seg.get("leg_minutes") or [None] * len(leg_ee)
+            for i, ee in enumerate(leg_ee):
+                m = leg_min[i] if i < len(leg_min) else None
+                total += float(m) if m is not None else float(ee) * fallback_pace
+    return total
 
 
 def plan_journey(host, state: dict, world_data: dict, destination_node_id: str,
@@ -153,7 +205,9 @@ def plan_journey(host, state: dict, world_data: dict, destination_node_id: str,
         world_data, current_map, current_node, destination_node_id)
     if itinerary is None:
         return ("instant", target_map, destination_node_id)
-    if minutes_per_edge <= 0 or itinerary["ee_total"] <= 0:
+    has_exp = bool(itinerary.get("has_explicit_minutes"))
+    exp_mins = _itinerary_explicit_minutes(itinerary, minutes_per_edge) if has_exp else 0.0
+    if minutes_per_edge <= 0 or (has_exp and exp_mins <= 0.0) or (not has_exp and itinerary["ee_total"] <= 0):
         return ("instant", itinerary["destination_map_id"], destination_node_id)
     eta = None
     try:
@@ -161,7 +215,10 @@ def plan_journey(host, state: dict, world_data: dict, destination_node_id: str,
     except (TypeError, ValueError):
         eta = None
     if not eta or eta <= 0:
-        eta = max(1, round(itinerary["ee_total"] * minutes_per_edge))
+        if has_exp:
+            eta = max(1, round(exp_mins))
+        else:
+            eta = max(1, round(itinerary["ee_total"] * minutes_per_edge))
     record = {
         "phase": "journey",
         "itinerary": itinerary,
@@ -174,6 +231,8 @@ def plan_journey(host, state: dict, world_data: dict, destination_node_id: str,
         "transport": transport or "",
         "map_id": current_map,
     }
+    if has_exp:
+        record["fallback_minutes_per_leg"] = minutes_per_edge
     return ("journey", record)
 
 
@@ -215,6 +274,11 @@ def _mirror_grown_node(map_record: dict, grown: dict) -> str | None:
                  if (e.get("from"), e.get("to")) not in known]
     edges.extend(new_edges)
     existing = next((n for n in nodes if n.get("id") == node.get("id")), None)
+    if existing is None and node.get("name"):
+        ws = _world_shared()
+        nk = ws.join_key(node.get("name"))
+        if nk:
+            existing = next((n for n in nodes if ws.join_key(n.get("name")) == nk), None)
     if existing is None:
         nodes.append(dict(node))
         return "added"
@@ -280,18 +344,60 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
     world_data = state.get("world_data")
     if not world_data:
         return {}
-    ensure_v2(state)
+    ws = _world_shared()
+    world_dirty = bool(ensure_v2(state))
     mutation = mutation or {}
     travel = get_travel(state)
     current_node = state.get("player_location_node_id")
     current_map = player_map_id(state)
+    current_turn = int(state.get("turn", 0) or 0)
+    save_id = state.get("active_save_id")
+    prev_wb_data = ((state.get("module_data") or {}).get("wb_worldgen") or {})
+
+    visited_nodes = list(prev_wb_data.get("visited_node_ids")
+                         or ([current_node] if current_node else []))
+    rumored_map = dict(prev_wb_data.get("rumored_node_ids") or {})
+    visited_dirty = False
+    rumored_dirty = False
+
+    def mark_visited(nid):
+        nonlocal visited_dirty, rumored_dirty
+        if nid and nid not in visited_nodes:
+            visited_nodes.append(nid)
+            visited_dirty = True
+        if nid and nid in rumored_map:
+            rumored_map.pop(nid, None)
+            rumored_dirty = True
+
+    if current_node and current_node not in visited_nodes:
+        mark_visited(current_node)
+
+    raw_rumors = mutation.get("newly_rumored_locations")
+    if raw_rumors:
+        if isinstance(raw_rumors, list):
+            rumor_items = [str(x).strip() for x in raw_rumors if str(x).strip()]
+        else:
+            rumor_items = [x.strip() for x in re.split(r"[,;\n]+", str(raw_rumors)) if x.strip()]
+        revealed_set = set(state.get("revealed_node_ids") or [])
+        for item in rumor_items:
+            _, r_nid = ws.resolve_node_reference(world_data, item, preferred_map_id=current_map)
+            if r_nid and r_nid != current_node and r_nid not in visited_nodes and r_nid not in revealed_set:
+                if r_nid not in rumored_map:
+                    rumored_map[r_nid] = f"rumored on turn {current_turn}"
+                    rumored_dirty = True
 
     new_node_id = clean_option(mutation.get("player_location_node_id"))
+    if new_node_id:
+        if new_node_id not in node_index(world_data):
+            _, resolved_nid = ws.resolve_node_reference(
+                world_data, new_node_id, preferred_map_id=current_map)
+            new_node_id = resolved_nid
     new_region = clean_option(mutation.get("player_location_region"))
     passage_id = clean_option(mutation.get("player_passage"))
     if passage_id in ("none", "None", ""):
         passage_id = None
     grow_desc = str(mutation.get("new_sub_location") or "").strip()
+    cancelled = bool(mutation.get("travel_cancelled"))
     interrupted = bool(mutation.get("travel_interrupted"))
     completed = bool(mutation.get("travel_completed"))
     try:
@@ -307,6 +413,21 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
     revealed_dirty = False
     newly_revealed: list[str] = []
     fringe_neighbors: list[str] = []
+
+    def _finalize(res: dict, travel_delta: int | None = None) -> dict:
+        if visited_dirty:
+            res.setdefault("module_data", {}).setdefault("wb_worldgen", {})["visited_node_ids"] = visited_nodes
+        if rumored_dirty:
+            res.setdefault("module_data", {}).setdefault("wb_worldgen", {})["rumored_node_ids"] = rumored_map
+        if travel_delta is not None:
+            wg = res.setdefault("module_data", {}).setdefault("wb_worldgen", {})
+            wg["last_travel_minutes_delta"] = max(0, int(travel_delta))
+            wg["last_travel_turn"] = current_turn
+        if revealed_dirty and "revealed_node_ids" not in res:
+            res["revealed_node_ids"] = revealed
+        if world_dirty:
+            res["world_data"] = world_data
+        return res
 
     def reveal_around(nid, map_id=None):
         # Fog opens only where the player actually stands. Direct neighbors
@@ -339,28 +460,33 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
         node = node_index(world_data).get(nid) or {}
         return node.get("region") or state.get("player_location_region")
 
-    def land_at(map_id, node_id):
-        """Arrive somewhere — possibly on another map — instantly."""
+    def land_at(map_id, node_id, travel_delta: int | None = None):
+        """Arrive somewhere — possibly on another map — cleanly."""
+        mark_visited(node_id)
         reveal_around(node_id, map_id)
         queue_revealed_backfill()
         _expansion.maybe_expand_node(host, state, node_id)
-        return {
+        return _finalize({
             "player_location_node_id": node_id,
             "player_location_map_id": map_id,
             "player_location_region": new_region or region_of(node_id),
             "revealed_node_ids": revealed,
             "module_data": {"wb_worldgen": {"travel": None, "site_position": None}},
             "module_data_replace": ["travel", "site_position"],
-        }
+        }, travel_delta=travel_delta)
+
+    prev_minutes_baseline = int((travel or {}).get("minutes_traveled", 0) or 0)
 
     def start_journey(planned):
         """Adopt a plan_journey result: land instantly or set the record."""
-        nonlocal travel, site_position_update
+        nonlocal travel, site_position_update, prev_minutes_baseline
         if planned is None:
             return False
         if planned[0] == "instant":
-            return land_at(planned[1], planned[2])
+            delta = minutes_covered if minutes_covered > 0 else None
+            return land_at(planned[1], planned[2], travel_delta=delta)
         travel = planned[1]
+        prev_minutes_baseline = 0
         if new_region:
             travel["destination_region"] = new_region
         site_position_update = {"site_position": None}  # walked out
@@ -371,6 +497,8 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
         return True
 
     def persist_world():
+        nonlocal world_dirty
+        world_dirty = True
         sm = host._services.get("session_manager") if host._services else None
         if sm is not None and sm.state.get("world_data") is world_data:
             _sync.write_session_world_data(sm)
@@ -378,7 +506,7 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
     async def absorb_authored(authored):
         """Make an author_location result visible in this session: mirror a
         NEW-founded node (+ link edges) into the session's world_data, or
-        sync a claimed slot's fresh fields onto its existing node."""
+        merge a claimed slot's fresh fields onto its existing node (save-only)."""
         new_node = authored.get("new_node")
         if new_node is not None:
             target_record = get_map(world_data, authored.get("map_id")) or {}
@@ -389,23 +517,42 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
                     dict(e) for e in authored.get("new_edges") or [])
                 persist_world()
                 await _sync.embed_backfilled_nodes(
-                    host, state.get("world_id"), [new_node["id"]])
+                    host, state.get("world_id"), [new_node["id"]], save_id=save_id)
         else:
-            _sync.sync_enriched_nodes(host, state.get("world_id"), [authored["node_id"]])
+            authored_node = authored.get("node")
+            if not isinstance(authored_node, dict) and isinstance(authored.get("_draft_world_data"), dict):
+                authored_node = node_index(authored["_draft_world_data"]).get(authored.get("node_id"))
+            if not isinstance(authored_node, dict) and authored.get("world_modified"):
+                authored_node = authored
+            target = node_index(world_data).get(authored.get("node_id"))
+            if isinstance(authored_node, dict) and target is not None:
+                if _sync.merge_node_fields(target, authored_node):
+                    persist_world()
+                await _sync.embed_backfilled_nodes(
+                    host, state.get("world_id"), [authored["node_id"]], save_id=save_id)
+            else:
+                _sync.sync_enriched_nodes(
+                    host, state.get("world_id"), [authored["node_id"]], save_id=save_id)
 
     async def grow_inside(parent_node_id, desc):
         """Author ``desc`` as a place inside a site's interior map, creating
         the interior first when it doesn't exist yet (the expansion is told
         it must include this place). Mirrors the growth into the session and
         returns (map_id, node_id) to land at, or None."""
+        had_maps = set((world_data.get("maps") or {}).keys())
         child = await _expansion.ensure_child_map(
             host, state, parent_node_id, must_include=desc)
         if child is None:
             return None
+        if child.get("map_id") not in had_maps:
+            persist_world()
         map_id = child.get("map_id")
         try:
-            grown = await host.world_builder.grow_child_map(
-                state.get("world_id"), map_id, desc)
+            grown = await _call_save_only(
+                host.world_builder.grow_child_map,
+                state.get("world_id"), map_id, desc,
+                world_data=world_data,
+            )
         except Exception:
             grown = None
         # A belongs_outside veto here would bounce back across the boundary —
@@ -418,7 +565,7 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
             persist_world()
             if outcome in ("added", "named"):
                 await _sync.embed_backfilled_nodes(
-                    host, state.get("world_id"), [node["id"]])
+                    host, state.get("world_id"), [node["id"]], save_id=save_id)
         return map_id, node["id"]
 
     # --- Secret discovery: an earned find unhides a connection (no move) ---
@@ -440,21 +587,16 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
     new_location_desc = str(mutation.get("custom_transition_new_location") or "").strip()
 
     if custom_desc and not custom_target and new_location_desc:
-        # The destination doesn't exist yet — author it onto a fitting
-        # unnamed spot (one full-attention call), then land there. The
-        # player's current node anchors the placement: a destination
-        # described relative to here ("the school's storage building")
-        # must end up nearby, not wherever the region vaguely fits.
         try:
-            authored = await host.world_builder.author_location(
+            authored = await _call_save_only(
+                host.world_builder.author_location,
                 state.get("world_id"), new_location_desc,
-                anchor_node_id=current_node)
+                anchor_node_id=current_node,
+                world_data=world_data,
+            )
         except Exception:
             authored = None
         if authored and authored.get("belongs_inside"):
-            # Cross-boundary redirect: the destination is really a spot
-            # INSIDE an existing site — grow that site's interior and land
-            # there instead of founding a map node of its own.
             landed = await grow_inside(authored["belongs_inside"], new_location_desc)
             if landed:
                 return land_at(*landed)
@@ -493,18 +635,11 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
                 persist_world()
             return land_at(target_map, custom_target)
 
-    # --- Entering the current node's own interior AND a specific new place
-    # inside it was declared ("I enter the school's pool through a side
-    # entrance"): resolve the two together. Processed separately, the passage
-    # runs first and lands (or starts a journey) at the generic entrance,
-    # returning before the declared place is ever created — the player ends
-    # up in the entrance hall instead of the pool. grow_inside creates the
-    # interior when needed (told it must include the place), grows or
-    # matches the place, and the player lands there directly.
+    # --- Entering the current node's own interior AND a specific new place ---
     if grow_desc and current_node and passage_id:
         entering_own_interior = passage_id == f"enter:{current_node}"
         if not entering_own_interior:
-            for v in connections_from(world_data, current_map, include_hidden=True):
+            for v in connections_from(world_data, current_map, include_hidden=False):
                 if v["connection"].get("id") == passage_id:
                     far_record = get_map(world_data, v["far"].get("map_id") or "") or {}
                     entering_own_interior = far_record.get("anchor_node_id") == current_node
@@ -513,16 +648,16 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
             landed = await grow_inside(current_node, grow_desc)
             if landed:
                 return land_at(*landed)
-            # Interior generation timed out or vetoed the place — fall
-            # through to the plain entrance so the player still gets inside;
-            # the place lands on a later turn.
 
     # --- Entering an unmapped place: its child map is created on demand ----
     if passage_id and passage_id.startswith("enter:"):
         target = passage_id.split(":", 1)[1]
         if target and target == current_node:
+            had_maps = set((world_data.get("maps") or {}).keys())
             child = await _expansion.ensure_child_map(host, state, target)
             if child is not None:
+                if child.get("map_id") not in had_maps:
+                    persist_world()
                 entry_views = [v for v in connections_from(world_data, current_map, target)
                                if v["far"].get("map_id") == child.get("map_id")]
                 if entry_views:
@@ -559,13 +694,11 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
             passage_id = None
 
     # --- A passage through a connection to another map --------------------
-    # The itinerary planner routes to the connection's far side: walking to
-    # the near end first, crossing, all in one journey. Zero-cost plans
-    # (instant door at the player's node) land immediately.
+    # Hidden connections NOT yet discovered (include_hidden=False) are refused.
     if passage_id:
         connection = find_connection(world_data, passage_id)
         if connection is not None:
-            views = [v for v in connections_from(world_data, current_map, include_hidden=True)
+            views = [v for v in connections_from(world_data, current_map, include_hidden=False)
                      if v["connection"].get("id") == passage_id]
             if views:
                 near, far = views[0]["near"], views[0]["far"]
@@ -580,29 +713,28 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
                 new_node_id = None  # the passage decides the movement this turn
 
     # --- A new place inside the current map (story-created sub-location) ---
-    # The Reader described somewhere inside this child map that isn't on it
-    # yet ("the storage building behind the school"): author it onto the map
-    # right where it belongs — anchored at the player — then move there like
-    # any declared destination.
     if grow_desc and not new_node_id and not passage_id:
         current_map_record = get_map(world_data, current_map) or {}
         if current_map_record.get("anchor_node_id"):
             grown = None
             try:
-                grown = await host.world_builder.grow_child_map(
+                grown = await _call_save_only(
+                    host.world_builder.grow_child_map,
                     state.get("world_id"), current_map, grow_desc,
-                    near_node_id=current_node)
+                    near_node_id=current_node,
+                    world_data=world_data,
+                )
             except Exception:
                 grown = None
             if grown and grown.get("belongs_outside"):
-                # The engine vetoed: this is its own destination in the wider
-                # world. Author it out there, anchored at the site's overworld
-                # node (map ancestry), and step outside to it.
                 authored = None
                 try:
-                    authored = await host.world_builder.author_location(
+                    authored = await _call_save_only(
+                        host.world_builder.author_location,
                         state.get("world_id"), grow_desc,
-                        anchor_node_id=_ancestry_anchor(world_data, current_map))
+                        anchor_node_id=_ancestry_anchor(world_data, current_map),
+                        world_data=world_data,
+                    )
                 except Exception:
                     authored = None
                 if authored and authored.get("node_id"):
@@ -612,20 +744,14 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
                         return land_at(target_map, authored["node_id"])
             elif grown and (grown.get("node") or {}).get("id"):
                 node = grown["node"]
-                # Mirror the growth onto the session's own world_data copy
-                # (the facade grew the world-level bundle, not this dict).
-                # An existing-match can still heal a stale session copy whose
-                # node never received its world-level name.
                 outcome = _mirror_grown_node(current_map_record, grown)
                 if outcome:
                     persist_world()
                     if outcome in ("added", "named"):
                         await _sync.embed_backfilled_nodes(
-                            host, state.get("world_id"), [node["id"]])
+                            host, state.get("world_id"), [node["id"]], save_id=save_id)
                 new_node_id = node["id"]
         elif current_node:
-            # On the overworld at an expandable (or already expanded) site:
-            # the spot belongs inside it — grow the interior and step in.
             landed = await grow_inside(current_node, grow_desc)
             if landed:
                 return land_at(*landed)
@@ -639,6 +765,14 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
             return land_at(converted[1], converted[2])
         else:
             travel = converted[1]
+            prev_minutes_baseline = int(travel.get("minutes_traveled", 0) or 0)
+
+    # --- Journey cancelled by player / story --------------------------------
+    if travel and cancelled:
+        return _finalize({
+            "module_data": {"wb_worldgen": {"travel": None, **site_position_update}},
+            "module_data_replace": ["travel"],
+        }, travel_delta=0)
 
     # --- A Reader-declared destination (anywhere in the world) ------------
     wants_move = new_node_id and new_node_id != current_node
@@ -649,30 +783,32 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
             planned = plan_journey(host, state, world_data, new_node_id,
                                    destination_region=new_region)
             if planned is None:
-                # Unknown destination — land rather than trap the player.
                 return land_at(current_map, new_node_id)
             started = start_journey(planned)
             if started is not True:
                 return started
 
     if not travel:
-        if site_position_update:
-            return {"module_data": {"wb_worldgen": dict(site_position_update)}}
-        if revealed_dirty:
-            queue_revealed_backfill()
-            return {"revealed_node_ids": revealed}
+        if site_position_update or revealed_dirty or world_dirty or visited_dirty or rumored_dirty:
+            res = {}
+            if site_position_update:
+                res["module_data"] = {"wb_worldgen": dict(site_position_update)}
+            if revealed_dirty:
+                queue_revealed_backfill()
+                res["revealed_node_ids"] = revealed
+            return _finalize(res)
         return {}
 
     # --- Travel switched off mid-journey: the trip completes instantly -----
     if travel_minutes_per_edge(host) <= 0:
         destination = travel.get("destination_node_id")
         if not destination:
-            return {"module_data": {"wb_worldgen": {"travel": None, **site_position_update}},
-                    "module_data_replace": ["travel"]}
+            return _finalize({"module_data": {"wb_worldgen": {"travel": None, **site_position_update}},
+                              "module_data_replace": ["travel"]}, travel_delta=0)
         new_region = new_region or travel.get("destination_region")
         return land_at(travel.get("destination_map_id")
                        or map_of_node(world_data, destination) or current_map,
-                       destination)
+                       destination, travel_delta=0)
 
     # --- Advance the journey by the minutes the story spent traveling ------
     eta = max(1, int(travel.get("eta_minutes", 1)))
@@ -681,6 +817,7 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
     elif not interrupted and minutes_covered > 0:
         travel["minutes_traveled"] = travel.get("minutes_traveled", 0) + minutes_covered
 
+    travel_delta = max(0, int(travel.get("minutes_traveled", 0)) - prev_minutes_baseline)
     moved = (completed or (not interrupted and minutes_covered > 0))
     location_update = {}
     if moved:
@@ -689,16 +826,19 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
         cursor = travel.get("waypoint_cursor", 0)
         waypoints = position.get("waypoints") or []
         for wp_map, wp_node in waypoints[cursor:]:
+            mark_visited(wp_node)
             reveal_around(wp_node, wp_map)
         travel["waypoint_cursor"] = max(cursor, len(waypoints))
 
         if position.get("arrived") or travel["minutes_traveled"] >= eta:
             new_region = new_region or travel.get("destination_region")
             return land_at(travel.get("destination_map_id"),
-                           travel.get("destination_node_id"))
+                           travel.get("destination_node_id"),
+                           travel_delta=travel_delta)
 
         spot = position.get("position") or {}
         if spot.get("node_id") and spot["node_id"] != current_node:
+            mark_visited(spot["node_id"])
             location_update = {
                 "player_location_node_id": spot["node_id"],
                 "player_location_map_id": spot.get("map_id") or current_map,
@@ -708,12 +848,10 @@ async def on_mutate_state(host, mutation: dict, state: dict, sdk) -> dict:
     result = {"module_data": {"wb_worldgen": {"travel": travel, **site_position_update}},
               "module_data_replace": ["travel"]}
     if location_update:
-        # The player physically moved to another node — they are no longer
-        # inside the previous location's interior.
         result["module_data"]["wb_worldgen"]["site_position"] = None
         result.update(location_update)
         result["revealed_node_ids"] = revealed
     elif revealed_dirty:
         result["revealed_node_ids"] = revealed
     queue_revealed_backfill()
-    return result
+    return _finalize(result, travel_delta=travel_delta)

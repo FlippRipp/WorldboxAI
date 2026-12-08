@@ -31,6 +31,9 @@ _MEMORY_COLUMNS = {
     "importance": "INTEGER",
     "reason": "TEXT DEFAULT ''",
     "permanent": "INTEGER DEFAULT 0",
+    "location_node_id": "TEXT DEFAULT ''",
+    "location_map_id": "TEXT DEFAULT ''",
+    "location_region": "TEXT DEFAULT ''",
 }
 
 _WORLD_COLUMNS = {
@@ -144,36 +147,48 @@ class MemoryManager:
 
     def add_memory(self, vector: List[float], text: str, turn: int, importance: int,
                    summary: str = "", entities: list[str] = None, topics: list[str] = None,
-                   turn_range: str = "", reason: str = "", permanent: bool = False) -> str:
+                   turn_range: str = "", reason: str = "", permanent: bool = False,
+                   location_node_id: str = "", location_map_id: str = "",
+                   location_region: str = "") -> str:
         entities_json = json.dumps(entities or [], ensure_ascii=False)
         topics_json = json.dumps(topics or [], ensure_ascii=False)
         memory_id = str(uuid.uuid4())
         self.conn.execute(
             """INSERT INTO memories
                (id, embedding, text, summary, entities, topics, turn_range,
-                turn_generated, importance, reason, permanent)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                turn_generated, importance, reason, permanent,
+                location_node_id, location_map_id, location_region)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 memory_id, _serialize(vector), text, summary or text,
                 entities_json, topics_json, turn_range or "",
                 turn, importance, reason or "", 1 if permanent else 0,
+                location_node_id or "", location_map_id or "", location_region or "",
             ),
         )
         self.conn.commit()
         return memory_id
 
     def search_memories(self, query_vector: List[float], current_turn: int, limit: int = 3,
-                        with_scores: bool = False):
+                        with_scores: bool = False, current_node_id: str = ""):
+        fetch_limit = max(limit * 3, limit + 10) if current_node_id else limit
         rows = self.conn.execute(
             """SELECT *, vec_distance_l2(embedding, ?) AS dist
                FROM memories
                WHERE turn_generated <= ?
                ORDER BY dist
                LIMIT ?""",
-            (_serialize(query_vector), current_turn, limit),
+            (_serialize(query_vector), current_turn, fetch_limit),
         ).fetchall()
-        results = []
+        scored = []
         for row in rows:
+            raw_dist = float(row["dist"] or 0.0)
+            eff_dist = raw_dist * 0.9 if (current_node_id and row["location_node_id"] == current_node_id) else raw_dist
+            scored.append((eff_dist, row))
+        if current_node_id:
+            scored.sort(key=lambda pair: pair[0])
+        results = []
+        for _, row in scored[:limit]:
             formatted = self._raw_memory_row(row)
             if with_scores:
                 formatted["dist"] = row["dist"]
@@ -347,6 +362,9 @@ class MemoryManager:
             "importance": row.get("importance", 5),
             "reason": row.get("reason", ""),
             "permanent": bool(row.get("permanent", False)),
+            "location_node_id": row.get("location_node_id", ""),
+            "location_map_id": row.get("location_map_id", ""),
+            "location_region": row.get("location_region", ""),
         }
 
     def _format_memory_row(self, row) -> dict:
@@ -372,6 +390,9 @@ class MemoryManager:
             "importance": row.get("importance", 5),
             "reason": row.get("reason", ""),
             "permanent": bool(row.get("permanent", False)),
+            "location_node_id": row.get("location_node_id", ""),
+            "location_map_id": row.get("location_map_id", ""),
+            "location_region": row.get("location_region", ""),
         }
 
     # ── world index ──────────────────────────────────────────────────────────
@@ -724,15 +745,13 @@ class MemoryManager:
                 for node in map_rec.get("nodes", []):
                     if not (node.get("name") and node.get("description")):
                         continue
-                    # Format lockstep with wbruntime.sync.node_world_entry /
-                    # maps_expand.map_world_entries (incremental writers).
-                    details = f" Storyteller notes: {node['additional_details']}" \
-                        if node.get("additional_details") else ""
+                    # Public RAG carries surface facts only; private storyteller notes
+                    # (additional_details / Secret:) stay inside <storyteller_notes>.
                     if map_id == root_map_id:
-                        text = f"Location: {node['name']} ({node.get('type', 'location')}). {node['description']}{details}"
+                        text = f"Location: {node['name']} ({node.get('type', 'location')}). {node['description']}"
                         region = node.get("region") or node.get("name", "")
                     else:
-                        text = f"Location [{label}]: {node['name']} ({node.get('type', 'location')}). {node['description']}{details}"
+                        text = f"Location [{label}]: {node['name']} ({node.get('type', 'location')}). {node['description']}"
                         region = label
                     entries.append({
                         "id": str(uuid.uuid4()),
@@ -747,22 +766,18 @@ class MemoryManager:
                 layer_map = map_layer.get("map", {})
                 for node in layer_map.get("nodes", []):
                     if node.get("name") and node.get("description"):
-                        details = f" Storyteller notes: {node['additional_details']}" \
-                            if node.get("additional_details") else ""
                         entries.append({
                             "id": str(uuid.uuid4()),
-                            "text": f"Location [{layer_name}]: {node['name']} ({node.get('type', 'location')}). {node['description']}{details}",
+                            "text": f"Location [{layer_name}]: {node['name']} ({node.get('type', 'location')}). {node['description']}",
                             "source_type": "node",
                             "source_id": node.get("id", ""),
                             "region": layer_name,
                         })
             for node in world_map.get("nodes", []):
                 if node.get("name") and node.get("description"):
-                    details = f" Storyteller notes: {node['additional_details']}" \
-                        if node.get("additional_details") else ""
                     entries.append({
                         "id": str(uuid.uuid4()),
-                        "text": f"Location: {node['name']} ({node.get('type', 'location')}). {node['description']}{details}",
+                        "text": f"Location: {node['name']} ({node.get('type', 'location')}). {node['description']}",
                         "source_type": "node",
                         "source_id": node.get("id", ""),
                         "region": node.get("name", ""),
@@ -787,8 +802,6 @@ class MemoryManager:
                 text = f"Place in {parent_name}: {sub['name']} ({sub.get('type', 'place')})"
                 if sub.get("description"):
                     text += f". {sub['description']}"
-                if sub.get("additional_details"):
-                    text += f" Storyteller notes: {sub['additional_details']}"
                 entries.append({
                     "id": str(uuid.uuid4()),
                     "text": text,
@@ -836,9 +849,13 @@ class MemoryManager:
         return entries
 
     def search_world(self, query_vector: List[float], limit: int = 3,
-                     with_scores: bool = False) -> list[dict]:
+                     with_scores: bool = False,
+                     allowed_node_ids: Optional[set[str]] = None) -> list[dict]:
         if self._world_conn is None:
             return []
+        # When fog-of-war gating is supplied, over-fetch before filtering out
+        # unrevealed map nodes so non-node entries and revealed nodes still fill limit.
+        fetch_limit = max(limit * 6, limit + 30) if allowed_node_ids is not None else limit
         # Constant lorebook entries are excluded: they are always injected
         # separately, so retrieving them here would duplicate context.
         rows = self._world_conn.execute(
@@ -847,15 +864,20 @@ class MemoryManager:
                WHERE NOT (source_type = 'lorebook' AND COALESCE(constant, 0) = 1)
                ORDER BY dist
                LIMIT ?""",
-            (_serialize(query_vector), limit),
+            (_serialize(query_vector), fetch_limit),
         ).fetchall()
         results = []
         for row in rows:
+            stype = row["source_type"] or ""
+            sid = row["source_id"] or ""
+            if allowed_node_ids is not None and stype in ("node", "site", "site_node"):
+                if sid not in allowed_node_ids:
+                    continue
             entry = {
                 "id": row["id"] or "",
                 "text": row["text"] or "",
-                "source_type": row["source_type"] or "",
-                "source_id": row["source_id"] or "",
+                "source_type": stype,
+                "source_id": sid,
                 "region": row["region"] or "",
                 "sticky_turns": int(row["sticky_turns"] or 0),
                 "injection_depth": row["injection_depth"],
@@ -863,6 +885,8 @@ class MemoryManager:
             if with_scores:
                 entry["dist"] = row["dist"]
             results.append(entry)
+            if len(results) >= limit:
+                break
         return results
 
     def get_world_entries_by_source_ids(self, source_ids: list[str]) -> list[dict]:

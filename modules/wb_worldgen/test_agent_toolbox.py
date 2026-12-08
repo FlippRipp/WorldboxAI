@@ -871,14 +871,13 @@ def test_catalog_renders_step_config_contract():
 
 
 # ---------------------------------------------------------------------------
-# Evaluator excerpt honesty (the false "20 claimed, 12 listed" finding)
+# Evaluator excerpt completeness (no silent node caps in LLM rubric input)
 # ---------------------------------------------------------------------------
 
-def test_evaluator_excerpt_marks_truncation():
-    from wbworldgen.worldgen.agent.evaluator import (
-        _EXCERPT_NODES_PER_MAP, _content_excerpts)
+def test_evaluator_excerpt_includes_all_nodes():
+    from wbworldgen.worldgen.agent.evaluator import _content_excerpts
 
-    n = _EXCERPT_NODES_PER_MAP + 8
+    n = 20
     compiled = {"root_map_id": "root", "maps": {"root": {
         "map_id": "root", "label": "Root", "edges": [],
         "nodes": [{"id": f"n{i}", "name": f"Place {i}", "type": "town",
@@ -886,13 +885,9 @@ def test_evaluator_excerpt_marks_truncation():
                   for i in range(n)]}}}
     text = _content_excerpts(compiled)
     assert f"{n} locations, {n} named" in text
-    assert (f"the {_EXCERPT_NODES_PER_MAP} highest-importance of {n} "
-            "named locations are shown") in text
-    small = {"root_map_id": "root", "maps": {"root": {
-        "map_id": "root", "label": "R", "edges": [],
-        "nodes": [{"id": "a", "name": "A", "importance": 5,
-                   "description": "d"}]}}}
-    assert "excerpt truncated" not in _content_excerpts(small)
+    for i in range(n):
+        assert f"Place {i}" in text
+    assert "excerpt truncated" not in text
 
 
 # ---------------------------------------------------------------------------

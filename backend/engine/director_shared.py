@@ -22,6 +22,7 @@ from typing import Callable
 import zipfile
 
 from backend.engine.narrative_voice import state_pronoun_grounding
+from backend.engine import world_shared as _world_shared
 
 DEFAULT_OBSERVATION_TURNS = 4
 RECENT_INPUTS_COUNT = 6
@@ -155,6 +156,10 @@ def setting_material(state: dict) -> list[str]:
         )
 
     parts.append(f"<narrative_voice>\n{state_pronoun_grounding(state)}\n</narrative_voice>")
+
+    geo_block = _world_shared.format_world_geography_block(state)
+    if geo_block:
+        parts.append(geo_block)
 
     return parts
 

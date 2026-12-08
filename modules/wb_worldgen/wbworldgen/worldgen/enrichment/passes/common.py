@@ -65,10 +65,11 @@ def strip_leading_the(name: str) -> str:
     return stripped or name.strip()
 
 
-async def call_with_retries(services, fn, *, what: str, node_id, attempts: int = 3):
+async def call_with_retries(services, fn, *, what: str, node_id, attempts: int = 2):
     """Run one LLM-call coroutine factory under the shared rate-limit backoff
-    and concurrency semaphore, with transient-error retries. Returns the
-    call's result, or ``None`` when every attempt failed (already logged)."""
+    and concurrency semaphore, retrying transient network or rate-limit errors.
+    Deterministic failures (malformed data, schema errors, refusals) abort
+    immediately rather than repeating identical prompts."""
     for attempt in range(attempts):
         try:
             await services.backoff.wait()
@@ -77,9 +78,17 @@ async def call_with_retries(services, fn, *, what: str, node_id, attempts: int =
         except (asyncio.TimeoutError, ConnectionError, OSError) as e:
             logger.warning("Transient error in %s for node %s (attempt %d): %s",
                            what, node_id, attempt + 1, e)
+        except (ValueError, KeyError, TypeError) as e:
+            logger.error("%s non-retryable failure for node %s: %s", what, node_id, e)
+            return None
         except Exception as e:
-            services.backoff.note_rate_limit(e)
+            if type(e).__name__ == "LLMRefusalError":
+                logger.error("%s refused by model for node %s: %s", what, node_id, e)
+                return None
+            rate_limited = services.backoff.note_rate_limit(e)
             logger.error("%s failed for node %s: %s", what, node_id, e)
+            if not rate_limited:
+                return None
         if attempt < attempts - 1:
             await asyncio.sleep(0.5 * (attempt + 1))
     logger.error("%s exhausted retries for node %s, skipping", what, node_id)
