@@ -72,6 +72,7 @@ export default function ChatInput({ commands = [], onSend, onContinue, onStop, o
   const handleSend = useCallback(() => {
     if (blocked) return;
     if (isEmpty) {
+      if (inputValue) setInputValue('');
       onContinue?.();
       return;
     }
@@ -100,7 +101,7 @@ export default function ChatInput({ commands = [], onSend, onContinue, onStop, o
         setActiveIndex((i) => (i - 1 + suggestions.length) % suggestions.length);
         return;
       }
-      if (e.key === 'Enter' || e.key === 'Tab') {
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
         e.preventDefault();
         applyCommand(suggestions[activeIndex].command);
         return;
@@ -111,7 +112,7 @@ export default function ChatInput({ commands = [], onSend, onContinue, onStop, o
         return;
       }
     }
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && e.shiftKey) {
       e.preventDefault();
       handleSend();
     } else if (e.key === 'ArrowUp' && isEmpty && !blocked) {
@@ -211,7 +212,7 @@ export default function ChatInput({ commands = [], onSend, onContinue, onStop, o
               disabled={blocked}
               className="m-1.5 min-h-10 min-w-10 p-2 flex items-center justify-center rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 transition-colors shrink-0"
               aria-label={isEmpty ? 'Continue the story' : 'Send message'}
-              title={isEmpty ? 'Continue the story (no input)' : 'Send message'}
+              title={isEmpty ? 'Continue the story (Shift+Enter)' : 'Send message (Shift+Enter)'}
             >
               {isEmpty ? (
                 // Fast-forward icon → "continue the story on its own"
@@ -231,8 +232,8 @@ export default function ChatInput({ commands = [], onSend, onContinue, onStop, o
         {busy
           ? 'Generating… tap stop to interrupt.'
           : isEmpty
-            ? 'Enter alone continues the story · ↑ edit last message · ←/→ switch variants · / for commands.'
-            : 'Press Enter to send, Shift+Enter for new line.'}
+            ? 'Shift+Enter continues the story · ↑ edit last message · ←/→ switch variants · / for commands.'
+            : 'Press Shift+Enter to send, Enter for new line.'}
       </div>
     </div>
   );
