@@ -476,6 +476,12 @@ class PromptCompiler:
         validation_veto: str | None = None,
         generation_type: str | None = None,
         strict_post_processing: bool | None = None,
+        *,
+        opening_blocks: list[dict[str, Any]] | None = None,
+        replace_storyteller_task: bool = False,
+        force_story_style_voice: bool = False,
+        story_style_override: dict[str, Any] | None = None,
+        user_message_override: str | None = None,
     ) -> dict[str, Any]:
         strict = (
             bool(state.get("strict_post_processing", False))
@@ -484,7 +490,10 @@ class PromptCompiler:
         )
         blocks = self.normalize_pipeline(pipeline if pipeline is not None else state.get("prompt_pipeline"))
         generation_type = generation_type or "storytelling"
-        action = state.get("prompt_generation_action") or ("normal" if (state.get("input_text") or "").strip() else "continue")
+        has_user_input = bool(
+            (user_message_override if user_message_override is not None else (state.get("input_text") or "")).strip()
+        )
+        action = state.get("prompt_generation_action") or ("normal" if has_user_input else "continue")
         active_types = {generation_type}
         if generation_type == "storytelling":
             active_types.add(action)
@@ -523,6 +532,9 @@ class PromptCompiler:
         if module_norm:
             blocks.extend(b for b in module_norm if b["id"] not in anchored)
             self._validate_unique_block_ids(blocks)
+        if opening_blocks:
+            blocks.extend(self.normalize_pipeline(opening_blocks))
+            self._validate_unique_block_ids(blocks)
         if validation_veto:
             blocks.append(self._validation_veto_block(validation_veto))
 
@@ -539,7 +551,11 @@ class PromptCompiler:
 
         # Story style (themes/tags/pacing) is injected at depth 0 — the last
         # directive before generation — so it steers every turn's output.
-        story_style_block = self._story_style_block(state)
+        story_style_block = self._story_style_block(
+            state,
+            style_override=story_style_override,
+            force_voice=force_story_style_voice,
+        )
         if story_style_block:
             blocks.append(story_style_block)
 
@@ -558,6 +574,14 @@ class PromptCompiler:
                     trace.append(self._trace(block, skipped=True, reason="duplicate chat_history block"))
                     continue
                 has_history_block = True
+
+            if (
+                replace_storyteller_task
+                and block["id"] == "storyteller_task"
+                and block.get("source") == "engine"
+            ):
+                trace.append(self._trace(block, skipped=True, reason="replaced by opening scene task"))
+                continue
 
             block_gen_types = block.get("generation_types")
             if block.get("config", {}).get("st_unsupported_triggers") and not block_gen_types:
@@ -649,7 +673,10 @@ class PromptCompiler:
         if chat_start is None:
             chat_start = len(messages)
 
-        messages.append(self._current_input_message(state, macro_context=macro_context, macro_warnings=macro_warnings))
+        if user_message_override is not None:
+            messages.append({"role": "user", "content": user_message_override})
+        else:
+            messages.append(self._current_input_message(state, macro_context=macro_context, macro_warnings=macro_warnings))
 
         # Chat injections land `depth` messages from the bottom of the chat
         # (0 = after the current input). Slots are computed against the
@@ -946,13 +973,21 @@ class PromptCompiler:
     def _validation_veto_block(self, validation_veto: str) -> dict[str, Any]:
         return self._engine_directive_block("engine_validation_veto", "Validation Veto", validation_veto)
 
-    def _story_style_block(self, state: dict[str, Any]) -> dict[str, Any] | None:
+    def _story_style_block(
+        self,
+        state: dict[str, Any],
+        *,
+        style_override: dict[str, Any] | None = None,
+        force_voice: bool = False,
+    ) -> dict[str, Any] | None:
         """The story's editable style direction (themes/tags/pacing + perspective/tense)
         as a depth-0 chat injection. Returns None when nothing is set."""
+        style = style_override if style_override is not None else state.get("story_style")
         text = render_story_style(
-            state.get("story_style"),
+            style,
             settings=self.settings,
             player_name=extract_player_name(state),
+            force_voice=force_voice,
         )
         if not text:
             return None

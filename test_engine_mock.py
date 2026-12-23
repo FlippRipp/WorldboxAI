@@ -28,6 +28,12 @@ def _scenario_revision_engine():
     return engine
 
 
+def _join_messages(messages, role=None):
+    return "\n\n".join(
+        m["content"] for m in messages if role is None or m.get("role") == role
+    )
+
+
 @pytest.mark.parametrize("revision_mode", [None, "strict"])
 def test_scenario_revision_preserves_original_strict_prompts(revision_mode):
     engine = _scenario_revision_engine()
@@ -46,19 +52,23 @@ def test_scenario_revision_preserves_original_strict_prompts(revision_mode):
     desc_sys = description_messages[0]["content"]
     assert "You revise role-play scenario descriptions." in desc_sys
     assert "keeping the same base premise, setting, and roughly the same length." in desc_sys
+    assert "out-of-character creative direction" in desc_sys
     assert "second person, present tense" in desc_sys
     assert '"you"/"your" and "I"/"my" refer to' in desc_sys
     assert 'Output only valid JSON: {"scenario_description": "..."}' in desc_sys
 
     opening_messages = engine.llm.generate_story_from_messages.call_args.args[0]
-    open_sys = opening_messages[0]["content"]
-    assert "You are a creative storyteller adapting the opening message of a text-based RPG scenario." in open_sys
-    assert "<scenario>\n\nRevised setting.\n\n</scenario>" in open_sys
-    assert "<original_opening>\n\nOriginal opening.\n\n</original_opening>" in open_sys
-    assert "<narrative_voice>" in open_sys
-    assert "second person, present tense" in open_sys
-    assert "keeping the original's base situation, tone, structure, and approximate length" in open_sys
-    assert "written strictly in the perspective and tense specified in <narrative_voice>" in open_sys
+    all_sys = _join_messages(opening_messages, role="system")
+    all_user = _join_messages(opening_messages, role="user")
+    assert "You are a creative storyteller in a text-based RPG." in opening_messages[0]["content"]
+    assert "Describe the outcome of the player's action" not in all_sys
+    assert "<scenario>\nRevised setting.\n</scenario>" in all_sys
+    assert "<original_opening>\nOriginal opening.\n</original_opening>" in all_sys
+    assert "<story_style>" in all_sys
+    assert "second person, present tense" in all_sys
+    assert "keeping the original's base situation, tone, structure, and approximate length" in all_sys
+    assert "NEVER as wording to repeat or echo verbatim" in all_sys
+    assert "Set it in winter." in all_user
 
 
 def test_flexible_revision_updates_description_before_adapting_opening():
@@ -82,17 +92,18 @@ def test_flexible_revision_updates_description_before_adapting_opening():
     assert description_call.kwargs["response_format"] == {"type": "json_object"}
     opening_call = engine.llm.generate_story_from_messages.call_args
     opening_messages = opening_call.args[0]
-    assert "<scenario>\n\nRevised setting.\n\n</scenario>" in opening_messages[0]["content"]
-    assert scenario["scenario_description"] not in opening_messages[0]["content"]
-    assert scenario["starting_prompt"] in opening_messages[0]["content"]
-    assert request in opening_messages[1]["content"]
+    all_sys = _join_messages(opening_messages, role="system")
+    all_user = _join_messages(opening_messages, role="user")
+    assert "<scenario>\nRevised setting.\n</scenario>" in all_sys
+    assert scenario["scenario_description"] not in all_sys
+    assert scenario["starting_prompt"] in all_sys
+    assert request in all_user
     assert opening_call.args[1] is stream
-    for messages in (description_messages, opening_messages):
-        instructions = messages[0]["content"].lower()
+    for instructions in (description_messages[0]["content"].lower(), all_sys.lower()):
         assert "priority" in instructions
         assert "coheren" in instructions
     assert "keeping the same base premise" not in description_messages[0]["content"]
-    assert "keeping the original's base situation" not in opening_messages[0]["content"]
+    assert "keeping the original's base situation" not in all_sys
     assert result == {"content": "Revised opening.", "reasoning": ""}
     assert state["scenario_data"]["scenario_description"] == "Revised setting."
     assert state["scenario_data"]["starting_prompt"] == "Revised opening."
@@ -137,9 +148,244 @@ def test_flexible_revision_with_empty_description_still_adapts_opening():
     engine.llm.simple_completion.assert_not_awaited()
     engine.llm.generate_story_from_messages.assert_awaited_once()
     messages = engine.llm.generate_story_from_messages.call_args.args[0]
-    assert "Set it in winter." in messages[1]["content"]
+    assert "Set it in winter." in _join_messages(messages, role="user")
     assert result["content"] == "Revised opening."
     assert state["scenario_data"]["scenario_description"] == ""
+
+
+def test_scenario_rewrite_uses_active_prompt_pipeline_and_preset_blocks():
+    engine = _scenario_revision_engine()
+    custom_pipeline = [
+        {
+            "id": "custom_preset_style",
+            "type": "static_text",
+            "source": "user",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "config": {"text": "Write in lush gothic prose for ${player_name}.", "st_macros": True},
+        },
+        {
+            "id": "normal_only_block",
+            "type": "static_text",
+            "source": "user",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "generation_types": ["normal"],
+            "config": {"text": "Normal-action preset directive."},
+        },
+        {
+            "id": "continue_only_block",
+            "type": "static_text",
+            "source": "user",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "generation_types": ["continue"],
+            "config": {"text": "Should NOT appear during opening rewrite."},
+        },
+        {
+            "id": "player_character_context",
+            "type": "character_context",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "config": {},
+        },
+        {
+            "id": "storyteller_task",
+            "type": "static_text",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "config": {"text": "Describe the outcome of the player's action."},
+        },
+        {
+            "id": "preset_depth_zero",
+            "type": "static_text",
+            "source": "user",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "chat_injection",
+            "depth": 0,
+            "order": 50,
+            "config": {"text": "Show, never tell, character psychology."},
+        },
+    ]
+    state = {
+        "prompt_pipeline": custom_pipeline,
+        "characters": {"default_player": {"name": "Sera", "personality": "Observant and guarded"}},
+        "story_style": {"themes": "slow-burn mystery", "pacing": "deliberate"},
+        "scenario_data": {
+            "scenario_description": "A shrine atop a misty mountain.",
+            "starting_prompt": "You step into the shrine.",
+            "pending_modification_request": "the goddess is a sheltered girl",
+            "revision_mode": "flexible",
+        },
+    }
+
+    asyncio.run(engine.generate_intro(state))
+
+    messages = engine.llm.generate_story_from_messages.call_args.args[0]
+    all_text = _join_messages(messages)
+    assert "Write in lush gothic prose for Sera." in messages[0]["content"]
+    assert "Normal-action preset directive." in all_text
+    assert "Should NOT appear during opening rewrite." not in all_text
+    assert "Describe the outcome of the player's action." not in all_text
+    assert "Observant and guarded" in all_text
+    assert "Show, never tell, character psychology." in all_text
+    assert "slow-burn mystery" in all_text
+    assert "the goddess is a sheltered girl" in _join_messages(messages, role="user")
+    # Depth-0 preset block and story_style land after the user message.
+    user_idx = next(i for i, m in enumerate(messages) if m["role"] == "user")
+    trailing = _join_messages(messages[user_idx + 1:])
+    assert "Show, never tell, character psychology." in trailing
+    assert "<story_style>" in trailing
+    # Trace records storyteller_task replacement.
+    by_id = {entry["id"]: entry for entry in state["last_prompt_trace"]}
+    assert by_id["storyteller_task"]["skipped"] is True
+    assert by_id["storyteller_task"]["reason"] == "replaced by opening scene task"
+
+
+def test_default_intro_without_starting_prompt_uses_active_prompt_pipeline():
+    engine = _scenario_revision_engine()
+    custom_pipeline = [
+        {
+            "id": "custom_narrator",
+            "type": "static_text",
+            "source": "user",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "config": {"text": "Narrate like a gritty noir detective novel for ${player_name}."},
+        },
+        {
+            "id": "world_rules_context",
+            "type": "world_context",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "config": {},
+        },
+        {
+            "id": "player_character_context",
+            "type": "character_context",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "config": {},
+        },
+        {
+            "id": "storyteller_task",
+            "type": "static_text",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "config": {"text": "Describe the outcome of the player's action."},
+        },
+    ]
+    state = {
+        "prompt_pipeline": custom_pipeline,
+        "characters": {"default_player": {"name": "Kael", "short_appearance": "Weathered coat"}},
+        "world_data": {
+            "rules": {"genre": "Noir Fantasy", "tone": "Grim"},
+            "lore": {"world_name": "Cinderport", "premise": "A rain-slicked harbor city."},
+        },
+        "scenario_data": {
+            "scenario_description": "A vanished courier leaves one brass key.",
+            "starting_prompt": "",
+            "themes": "conspiracy",
+        },
+        "start_preference": "Begin in a quiet dockside tavern.",
+    }
+
+    result = asyncio.run(engine.generate_intro(state))
+
+    assert result == {"content": "Revised opening.", "reasoning": ""}
+    messages = engine.llm.generate_story_from_messages.call_args.args[0]
+    all_sys = _join_messages(messages, role="system")
+    all_user = _join_messages(messages, role="user")
+    assert "Narrate like a gritty noir detective novel for Kael." in messages[0]["content"]
+    assert "Cinderport" in all_sys
+    assert "Weathered coat" in all_sys
+    assert "<scenario>\nA vanished courier leaves one brass key.\n</scenario>" in all_sys
+    assert "conspiracy" in all_sys
+    assert "Describe the outcome of the player's action." not in all_sys
+    assert "Begin in a quiet dockside tavern." in all_user
+    assert "without echoing its wording verbatim" in all_user
+
+
+def test_opening_pipeline_respects_strict_post_processing_and_lorebook_without_engine_context():
+    from backend.engine.settings_registry import SettingsRegistry
+
+    engine = _scenario_revision_engine()
+    settings = SettingsRegistry()
+    settings.register("prompt.strict_post_processing", "toggle", True, is_global=True)
+    engine.settings = settings
+    engine.memory = SimpleNamespace(
+        has_world_index=lambda: True,
+        get_constant_lorebook_entries=lambda: [
+            {"text": "Moonlight weakens iron wards.", "injection_depth": None},
+            {"text": "Keep shrine terminology archaic.", "injection_depth": 0},
+        ],
+    )
+    pipeline = [
+        {
+            "id": "main_preset",
+            "type": "static_text",
+            "source": "user",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "config": {"text": "Custom preset prose rules."},
+        },
+        {
+            "id": "prefill",
+            "type": "static_text",
+            "source": "user",
+            "enabled": True,
+            "role_type": "assistant",
+            "placement": "chat_injection",
+            "depth": 0,
+            "config": {"text": "Assistant prefill text."},
+        },
+    ]
+    state = {
+        "prompt_pipeline": pipeline,
+        "scenario_data": {
+            "scenario_description": "A moonlit mountain shrine.",
+            "starting_prompt": "You arrive at the shrine.",
+            "pending_modification_request": "the goddess is a sheltered girl",
+        },
+    }
+
+    asyncio.run(engine.generate_intro(state))
+
+    messages = engine.llm.generate_story_from_messages.call_args.args[0]
+    # Strict post-processing consolidates system blocks and ends with a user turn.
+    assert [m["role"] for m in messages] == ["system", "user"]
+    assert "Custom preset prose rules." in messages[0]["content"]
+    assert "Moonlight weakens iron wards." in messages[0]["content"]
+    assert "Assistant prefill text." not in _join_messages(messages)
+    assert "Keep shrine terminology archaic." in messages[1]["content"]
+    assert "<story_style>" in messages[1]["content"]
+    assert "the goddess is a sheltered girl" in messages[1]["content"]
 
 
 def set_env(name: str, value: str | None):

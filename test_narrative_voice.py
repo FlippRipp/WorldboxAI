@@ -146,9 +146,10 @@ def test_modify_scenario_respects_perspective_tense_and_second_person_pronouns()
     assert "<requested_changes>\nyou remember your memories\n</requested_changes>" in desc_msgs[1]["content"]
 
     open_msgs = engine.llm.generate_story_from_messages.call_args.args[0]
-    assert "second person, past tense" in open_msgs[0]["content"]
-    assert "Alden (the player character)" in open_msgs[0]["content"]
-    assert "you remember your memories" in open_msgs[0]["content"]
+    open_sys = "\n\n".join(m["content"] for m in open_msgs if m["role"] == "system")
+    assert "second person, past tense" in open_sys
+    assert "Alden (the player character)" in open_sys
+    assert "you remember your memories" in open_sys
 
 
 def test_character_creator_grounds_second_person_inputs_to_character():

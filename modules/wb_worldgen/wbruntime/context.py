@@ -522,48 +522,14 @@ async def on_reader_context(host, state: dict, sdk) -> str:
 
 
 async def on_intro_context(host, state: dict, sdk) -> dict:
-    """Opening-scene world block: rules + premise + navigation primer +
-    current location."""
+    """Opening-scene world block: navigation primer + current location.
+    World rules and premise are supplied by the prompt pipeline's
+    world_context block, matching normal turns."""
     world_data = state.get("world_data")
     if not world_data:
         return {}
     ensure_v2(state)
     parts = []
-    rules = world_data.get("rules", {})
-    lore = world_data.get("lore", {})
-    if rules:
-        parts.append("<world_rules>")
-        parts.append(f"Genre: {rules.get('genre', 'N/A')}")
-        parts.append(f"Tone: {rules.get('tone', 'N/A')}")
-        parts.append(f"Magic Level: {rules.get('magic_level', 'N/A')}")
-        parts.append(f"Technology Era: {rules.get('tech_era', 'N/A')}")
-        parts.append(f"Lethality: {rules.get('lethality', 'N/A')}/10")
-        custom_rules = rules.get("custom_rules", [])
-        if custom_rules:
-            parts.append("Custom Rules:")
-            for rule in custom_rules:
-                parts.append(f"  - {rule}")
-        parts.append("</world_rules>")
-    if lore:
-        parts.append("<world_premise>")
-        world_name = lore.get("world_name", "")
-        if world_name:
-            parts.append(f"World: {world_name}")
-        premise = lore.get("premise", "")
-        if premise:
-            parts.append(premise)
-        central_conflict = lore.get("central_conflict", "")
-        if central_conflict:
-            parts.append(f"Central Conflict: {central_conflict}")
-        creation_myth = lore.get("creation_myth", "")
-        if creation_myth:
-            parts.append(f"Creation Myth: {creation_myth}")
-        eras = lore.get("historical_eras", [])
-        if eras:
-            parts.append("Historical Eras:")
-            for era in eras:
-                parts.append(f"  - {era.get('name', '')}: {era.get('summary', '')}")
-        parts.append("</world_premise>")
     if world_data.get("maps"):
         parts.append(MOVEMENT_PRIMER)
     location_text = build_location_context(host, state, world_data)

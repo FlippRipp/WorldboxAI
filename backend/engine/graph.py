@@ -4,14 +4,13 @@ from backend.sdk.mock_sdk import WorldBoxSDK, ValidationVeto
 from backend.engine.registry import ModuleRegistry
 from backend.engine.llm import LLMService
 from backend.engine.memory import MemoryManager
-from backend.engine.prompt_pipeline import PromptCompiler, build_auto_player_action_prompt, render_story_style
+from backend.engine.prompt_pipeline import PromptCompiler, build_auto_player_action_prompt
 from backend.engine.narrative_voice import (
     DEFAULT_PERSPECTIVE,
     DEFAULT_TENSE,
     PERSPECTIVE_SELECT_OPTIONS,
     TENSE_SELECT_OPTIONS,
     input_pronoun_grounding,
-    narration_voice_directive,
     resolve_narrative_voice,
     state_pronoun_grounding,
 )
@@ -32,22 +31,6 @@ VETO_MAX_RETRIES = 3
 CHARACTER_UPDATE_FIELDS = (
     "name", "gender", "race", "short_appearance", "full_appearance", "personality",
 )
-
-DEFAULT_STAT_TIERS = [
-    {"min": 1, "max": 4, "label": "Severely Impaired"},
-    {"min": 5, "max": 8, "label": "Below Average"},
-    {"min": 9, "max": 12, "label": "Average"},
-    {"min": 13, "max": 16, "label": "Above Average / Trained"},
-    {"min": 17, "max": 20, "label": "Expert / Peak Human"},
-    {"min": 21, "max": 25, "label": "Superhuman"},
-    {"min": 26, "max": 30, "label": "Legendary / Demigod"},
-]
-
-def _stat_tier_label(val: int, tiers: list[dict]) -> str:
-    for t in tiers:
-        if val >= t["min"] and val <= t["max"]:
-            return t["label"]
-    return "Unknown"
 
 class EngineGraph:
     # Module-visible capability flags. Modules probe this via
@@ -518,22 +501,160 @@ class EngineGraph:
     async def _ensure_memory(self):
         await self.ensure_memory()
 
+    def _get_prompt_compiler(self) -> PromptCompiler:
+        compiler = getattr(self, "prompt_compiler", None)
+        if compiler is None:
+            compiler = PromptCompiler(settings=getattr(self, "settings", None))
+        return compiler
+
+    def _collect_intro_lorebook(self) -> tuple[str, list[dict]]:
+        """Return (block_text, depth_injections) for always-on lorebook entries."""
+        memory = getattr(self, "memory", None)
+        if memory is None or not memory.has_world_index():
+            return "", []
+        entries = memory.get_constant_lorebook_entries()
+        if not entries:
+            return "", []
+        block_lines = []
+        depth_texts: dict[int, list[str]] = {}
+        for entry in entries:
+            if entry.get("injection_depth") is None:
+                block_lines.append(f"- {entry['text']}")
+            else:
+                depth_texts.setdefault(int(entry["injection_depth"]), []).append(entry["text"])
+        block_text = f"<lorebook>\n" + "\n".join(block_lines) + "\n</lorebook>" if block_lines else ""
+        depth_injections = [
+            {"depth": depth, "text": "<lorebook>\n" + "\n".join(f"- {t}" for t in texts) + "\n</lorebook>"}
+            for depth, texts in sorted(depth_texts.items())
+        ]
+        return block_text, depth_injections
+
     def _constant_lorebook_block(self) -> str:
         """Always-on lorebook entries (ST 'constant' flag) as a prompt block,
         or "" when there are none. Injected every turn, independent of RAG."""
-        if self.memory is None or not self.memory.has_world_index():
-            return ""
-        entries = self.memory.get_constant_lorebook_entries()
-        if not entries:
-            return ""
-        lines = "\n".join(f"- {e['text']}" for e in entries)
-        return f"<lorebook>\n{lines}\n</lorebook>"
+        block_text, _ = self._collect_intro_lorebook()
+        return block_text
+
+    async def _collect_intro_module_context(self, state: dict) -> list[str]:
+        """Collect opening-scene context blocks from active modules via on_intro_context."""
+        registry = getattr(self, "registry", None)
+        if registry is None:
+            return []
+        intro_active = state.get("module_configs", {}).get("__active_modules__")
+        intro_active_set = set(intro_active) if isinstance(intro_active, list) else None
+        blocks = []
+        for mod_id, mod_data in registry.get_modules().items():
+            if intro_active_set is not None and mod_id not in intro_active_set:
+                continue
+            hook = getattr(mod_data["backend"], "on_intro_context", None)
+            if hook is None:
+                continue
+            try:
+                module_state = self._build_module_state(state, mod_id, mod_data["manifest"].get("consumes", {}))
+                res = await hook(module_state, self.sdk)
+                text = res if isinstance(res, str) else (res.get("content", "") if isinstance(res, dict) else "")
+                if text:
+                    blocks.append(text)
+            except Exception as e:
+                print(f"Error in {mod_id} on_intro_context: {e}")
+        return blocks
+
+    async def _compile_opening_prompt(
+        self,
+        state: dict,
+        *,
+        opening_block_id: str,
+        opening_block_name: str,
+        opening_block_text: str,
+        user_message: str,
+        scenario_data: dict | None = None,
+        voice: dict | None = None,
+    ) -> dict:
+        """Compile an opening-scene or scenario-rewrite prompt through the active
+        prompt pipeline (preset), preserving all user/ST blocks, world & player
+        context, constant lorebook, active module blocks, story style, and
+        strict post-processing."""
+        compiler = self._get_prompt_compiler()
+        character = state.get("characters", {}).get("default_player", {})
+        character_name = character.get("name", "Adventurer")
+        resolved_voice = voice or resolve_narrative_voice(
+            state,
+            settings=getattr(self, "settings", None),
+            style_override=scenario_data if isinstance(scenario_data, dict) else None,
+            player_name=character_name,
+        )
+
+        effective_style = dict(scenario_data) if isinstance(scenario_data, dict) else {}
+        effective_style.update(
+            {k: v for k, v in (state.get("story_style") or {}).items() if v}
+        )
+        effective_style.setdefault("perspective", resolved_voice["perspective"])
+        effective_style.setdefault("tense", resolved_voice["tense"])
+
+        lore_block, lore_depth_injections = self._collect_intro_lorebook()
+        intro_ctx_blocks = await self._collect_intro_module_context(state)
+        extra_context = [*intro_ctx_blocks, *([lore_block] if lore_block else [])]
+
+        normalized_pipeline = compiler.normalize_pipeline(state.get("prompt_pipeline"))
+        has_engine_context = any(
+            b["type"] == "engine_context" and b.get("enabled", True)
+            for b in normalized_pipeline
+        )
+
+        block_text = opening_block_text
+        compile_context = list(state.get("current_context") or [])
+        if extra_context:
+            if has_engine_context:
+                compile_context.extend(extra_context)
+            else:
+                block_text = "\n\n".join([*extra_context, block_text])
+
+        compile_state = dict(state)
+        compile_state["input_text"] = ""
+        compile_state["prompt_generation_action"] = "normal"
+        compile_state["story_style"] = effective_style
+        compile_state["current_context"] = compile_context
+        compile_state["lore_depth_injections"] = (
+            list(state.get("lore_depth_injections") or []) + lore_depth_injections
+        )
+
+        module_prompt_blocks = (
+            await self._module_prompt_blocks(compile_state)
+            if getattr(self, "registry", None) is not None
+            else []
+        )
+
+        opening_block = {
+            "id": opening_block_id,
+            "type": "static_text",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "display_name": opening_block_name,
+            "category": "post_history",
+            "generation_types": None,
+            "config": {"text": block_text},
+        }
+
+        compiled = compiler.compile(
+            compile_state,
+            pipeline=normalized_pipeline,
+            module_blocks=module_prompt_blocks,
+            strict_post_processing=self._strict_post_processing_enabled(),
+            opening_blocks=[opening_block],
+            replace_storyteller_task=True,
+            force_story_style_voice=True,
+            story_style_override=effective_style,
+            user_message_override=user_message,
+        )
+        state["last_prompt_trace"] = compiled["trace"]
+        return compiled
 
     async def generate_intro(self, state: dict, streaming_callback=None) -> dict:
         character = state.get("characters", {}).get("default_player", {})
         character_name = character.get("name", "Adventurer")
-        module_data = state.get("module_data", {})
-        world_data = state.get("world_data")
         scenario_data = state.get("scenario_data")
         voice = resolve_narrative_voice(
             state,
@@ -546,7 +667,7 @@ class EngineGraph:
         # message, the story opens with it verbatim (no LLM generation) — unless
         # the player requested modifications at story creation, in which case
         # the scenario is rewritten first and the opening is regenerated as a
-        # streamed LLM response.
+        # streamed LLM response through the active prompt pipeline.
         if scenario_data:
             pending_request = (scenario_data.get("pending_modification_request") or "").strip()
             if pending_request:
@@ -557,7 +678,7 @@ class EngineGraph:
                 original_opening = (scenario_data.get("starting_prompt") or "").strip()
                 if original_opening:
                     result = await self._rewrite_starting_prompt(
-                        scenario_data, original_opening, pending_request, streaming_callback,
+                        state, scenario_data, original_opening, pending_request, streaming_callback,
                         voice=voice,
                     )
                     # The streamed rewrite becomes both the opening message and
@@ -581,102 +702,48 @@ class EngineGraph:
                     return {"content": starting_prompt, "reasoning": ""}
 
         parts = []
-
-        parts.append("You are a creative storyteller crafting the opening scene of a text-based RPG adventure. Never mention stat names, numbers, or game mechanics — describe everything through immersive narrative prose.")
-
-        character_lines = [f"<character>", f"Name: {character_name}"]
-        if module_data:
-            for mod_name, mod_state in module_data.items():
-                if isinstance(mod_state, dict):
-                    hp = mod_state.get("hp")
-                    max_hp = mod_state.get("max_hp")
-                    if hp is not None and max_hp is not None:
-                        character_lines.append(f"HP: {hp}/{max_hp}")
-                    stats = mod_state.get("stats")
-                    if isinstance(stats, dict) and stats:
-                        tier_list = state.get("module_configs", {}).get(mod_name, {}).get("stat_tiers", DEFAULT_STAT_TIERS) or DEFAULT_STAT_TIERS
-                        stat_parts = []
-                        for stat_name, stat_val in stats.items():
-                            label = _stat_tier_label(stat_val, tier_list)
-                            stat_parts.append(f"{stat_name} ({label})")
-                        if stat_parts:
-                            character_lines.append(f"Attributes: {', '.join(stat_parts)}")
-                    level = mod_state.get("level")
-                    if level is not None:
-                        character_lines.append(f"Level: {level}")
-        character_lines.append("</character>")
-        parts.append("\n".join(character_lines))
-
-        # World/setting context for the opening scene is contributed by modules
-        # (e.g. wb_worldgen) via on_intro_context, respecting the active set.
-        intro_active = state.get("module_configs", {}).get("__active_modules__")
-        intro_active_set = set(intro_active) if isinstance(intro_active, list) else None
-        for mod_id, mod_data in self.registry.get_modules().items():
-            if intro_active_set is not None and mod_id not in intro_active_set:
-                continue
-            hook = getattr(mod_data["backend"], "on_intro_context", None)
-            if hook is None:
-                continue
-            try:
-                module_state = self._build_module_state(state, mod_id, mod_data["manifest"].get("consumes", {}))
-                res = await hook(module_state, self.sdk)
-                text = res if isinstance(res, str) else (res.get("content", "") if isinstance(res, dict) else "")
-                if text:
-                    parts.append(text)
-            except Exception as e:
-                print(f"Error in {mod_id} on_intro_context: {e}")
-
-        # Always-on lorebook entries shape the opening scene too.
-        lore_block = self._constant_lorebook_block()
-        if lore_block:
-            parts.append(lore_block)
-
         if scenario_data:
             description = (scenario_data.get("scenario_description") or "").strip()
             if description:
-                parts.append("<scenario>")
-                parts.append(description)
-                parts.append("</scenario>")
+                parts.append(f"<scenario>\n{description}\n</scenario>")
 
-        # The story's themes/tags/pacing + perspective/tense shape the opening
-        # scene too; ongoing turns get the same directive as a depth-0 injection.
-        effective_style = dict(scenario_data) if isinstance(scenario_data, dict) else {}
-        effective_style.update(
-            {k: v for k, v in (state.get("story_style") or {}).items() if v}
+        parts.append("\n".join([
+            "<instructions>",
+            "Write the opening scene for this adventure. Do the following:",
+            "1. Vividly introduce the world and its atmosphere — weave worldbuilding naturally into the prose.",
+            "2. Establish the character's current situation and immediate surroundings through concrete sensory detail.",
+            "3. Put events into motion — create an inciting incident, a mystery, or a compelling hook that draws the character toward action.",
+            "4. Follow the active writing style and the narrative perspective and tense specified in <story_style>. Write 3-5 paragraphs of narrative prose (unless your style instructions specify otherwise). Do not use bullet points, lists, or XML tags in your output.",
+            '5. End with an open-ended moment that invites the player to act, but do NOT ask a direct question like "What do you do?"',
+            "</instructions>",
+        ]))
+
+        start_preference = (state.get("start_preference") or "").strip()
+        if start_preference:
+            user_prompt = (
+                "Begin the story. Treat the following starting preference as "
+                "out-of-character direction and weave it naturally into the opening "
+                f"scene without echoing its wording verbatim: {start_preference}"
+            )
+        else:
+            user_prompt = "Begin the story."
+
+        compiled = await self._compile_opening_prompt(
+            state,
+            opening_block_id="engine_opening_scene",
+            opening_block_name="Opening Scene Task",
+            opening_block_text="\n\n".join(parts),
+            user_message=user_prompt,
+            scenario_data=scenario_data,
+            voice=voice,
         )
-        effective_style.setdefault("perspective", voice["perspective"])
-        effective_style.setdefault("tense", voice["tense"])
-        style_text = render_story_style(
-            effective_style,
-            settings=getattr(self, "settings", None),
-            player_name=character_name,
-            force_voice=True,
-        )
-        if style_text:
-            parts.append(style_text)
 
-        parts.append("<instructions>")
-        parts.append("Write the opening scene for this adventure. Do the following:")
-        parts.append("1. Vividly introduce the world and its atmosphere — weave worldbuilding naturally into the prose.")
-        parts.append("2. Describe the character's current situation, appearance, and immediate surroundings.")
-        parts.append("3. Put events into motion — create an inciting incident, a mystery, or a compelling hook that draws the character toward action.")
-        parts.append("4. Write 3-5 paragraphs of narrative prose. Do not use bullet points, lists, or XML tags in your output.")
-        parts.append("5. End with an open-ended moment that invites the player to act, but do NOT ask a direct question like \"What do you do?\"")
-        parts.append("</instructions>")
-
-        system_content = "\n\n".join(parts)
-
-        start_preference = state.get("start_preference", "")
-        user_prompt = f'Begin the story. {start_preference}' if start_preference.strip() else "Begin the story."
-
-        messages = [
-            {"role": "system", "content": system_content},
-            {"role": "user", "content": user_prompt},
-        ]
-
-        return await self.llm.generate_story_from_messages(messages, streaming_callback,
+        return await self.llm.generate_story_from_messages(
+            compiled["messages"],
+            streaming_callback,
             inspector_ctx={"call_type": "storyteller", "step": "generate_intro"},
-            reasoning_callback=self.sdk.ui.emit_reasoning_token)
+            reasoning_callback=self.sdk.ui.emit_reasoning_token,
+        )
 
     async def run_intro_complete_hooks(self, state: dict) -> dict:
         """One-shot module pass after the opening message exists.
@@ -745,6 +812,12 @@ class EngineGraph:
             resolved_voice["tense"],
             resolved_voice["player_name"],
         )
+        ooc_rule = (
+            "Treat the requested changes as out-of-character creative direction, not text "
+            "to copy verbatim: translate shorthand ideas or labels into grounded, natural "
+            "in-world details (character background, demeanor, circumstances, and setting) "
+            "that fit seamlessly into the scenario."
+        )
         if scenario_data.get("revision_mode") == "flexible":
             instruction = (
                 "You revise role-play scenario descriptions. Treat the player's requested "
@@ -755,7 +828,7 @@ class EngineGraph:
                 "and update connected details even when the player has not listed every "
                 "necessary change. Preserve compatible details where useful and respect "
                 "anything the player explicitly asks to keep. "
-                f"{pronoun_rule} "
+                f"{ooc_rule} {pronoun_rule} "
                 "Return a complete, self-contained "
                 "scenario description, not an explanation of the edits. "
                 "Output only valid JSON: {\"scenario_description\": \"...\"}"
@@ -764,7 +837,7 @@ class EngineGraph:
             instruction = (
                 "You revise role-play scenario descriptions. Apply the player's requested "
                 "changes while keeping the same base premise, setting, and roughly the same "
-                f"length. {pronoun_rule} "
+                f"length. {ooc_rule} {pronoun_rule} "
                 "Output only valid JSON: {\"scenario_description\": \"...\"}"
             )
         messages = [
@@ -789,63 +862,76 @@ class EngineGraph:
 
     async def _rewrite_starting_prompt(
         self,
+        state: dict,
         scenario_data: dict,
         original_opening: str,
         request_text: str,
         streaming_callback=None,
         voice: dict | None = None,
     ) -> dict:
-        resolved_voice = voice or resolve_narrative_voice(
-            settings=getattr(self, "settings", None), style_override=scenario_data
-        )
-        parts = ["You are a creative storyteller adapting the opening message of a text-based RPG scenario."]
+        parts = []
         description = (scenario_data.get("scenario_description") or "").strip()
         if description:
-            parts.append("<scenario>")
-            parts.append(description)
-            parts.append("</scenario>")
-        parts.append("<original_opening>")
-        parts.append(original_opening)
-        parts.append("</original_opening>")
-        parts.append(
-            "<narrative_voice>\n"
-            + narration_voice_directive(
-                resolved_voice["perspective"],
-                resolved_voice["tense"],
-                resolved_voice["player_name"],
-            )
-            + "\n</narrative_voice>"
-        )
-        parts.append("<instructions>")
+            parts.append(f"<scenario>\n{description}\n</scenario>")
+        parts.append(f"<original_opening>\n{original_opening}\n</original_opening>")
+
         if scenario_data.get("revision_mode") == "flexible":
-            parts.append(
-                "Rewrite the opening message to fully realize the player's requested changes. "
-                "Change as much as needed for the scene to make sense, including its base "
-                "situation, setting, character roles, relationships, motivations, events, "
-                "tone, structure, and length. Follow through on the request's consequences "
-                "even when the player has not listed every necessary change. Give the player's "
-                "request priority and use the revised scenario description above, when present, "
-                "as context. Keep the opening consistent with these changes, replacing "
-                "conflicting details from the original opening. Preserve compatible details "
-                "where useful and respect "
-                "anything the player explicitly asks to keep. Write a complete, coherent "
-                "opening scene strictly in the perspective and tense specified in <narrative_voice> "
-                "that gives the player a situation to act on."
+            mode_guidance = (
+                "Rewrite the opening message to fully realize the player's out-of-character "
+                "premise direction. Change as much as needed for the scene to make sense, "
+                "including its base situation, setting, character roles, relationships, "
+                "motivations, events, tone, structure, and length. Follow through on the "
+                "direction's consequences even when the player has not listed every necessary "
+                "change. Give the player's direction priority and use the revised scenario "
+                "description above, when present, as context. Keep the opening consistent with "
+                "these changes, replacing conflicting details from the original opening. "
+                "Preserve compatible details where useful and respect anything the player "
+                "explicitly asks to keep. Write a complete, coherent opening scene that gives "
+                "the player a situation to act on."
             )
         else:
-            parts.append(
-                "Rewrite the opening message so it satisfies the player's requested changes "
-                "while keeping the original's base situation, tone, structure, and approximate "
-                "length, written strictly in the perspective and tense specified in <narrative_voice>."
+            mode_guidance = (
+                "Rewrite the opening message so it satisfies the player's out-of-character "
+                "premise direction while keeping the original's base situation, tone, "
+                "structure, and approximate length."
             )
-        parts.append("Output only the rewritten opening as narrative prose — no preamble, lists, or XML tags.")
-        parts.append("</instructions>")
-        messages = [
-            {"role": "system", "content": "\n\n".join(parts)},
-            {"role": "user", "content": f"Requested changes: {request_text}"},
-        ]
+
+        immersion_rules = (
+            "Immersion rules: Treat the player's direction as out-of-character premise "
+            "guidance, NEVER as wording to repeat or echo verbatim in the narration. "
+            "Show character traits, roles, and twists organically through concrete sensory "
+            "details, surroundings, mannerisms, behavior, and dialogue instead of stating "
+            "shorthand labels directly (for example, convey that someone is sheltered "
+            "through how they speak, react, or keep their space rather than announcing "
+            "'a sheltered girl'). Respect point-of-view knowledge — narrate only what the "
+            "protagonist would actually perceive or know in the moment rather than dumping "
+            "hidden facts as omniscient exposition."
+        )
+        style_rules = (
+            "Follow the active writing style, formatting rules, and the narrative "
+            "perspective and tense specified in <story_style>. Output only the rewritten "
+            "opening as narrative prose — no preamble, meta-commentary, lists, or XML tags."
+        )
+        parts.append(f"<instructions>\n{mode_guidance}\n\n{immersion_rules}\n\n{style_rules}\n</instructions>")
+
+        user_message = (
+            "Begin the story by rewriting the opening scene to incorporate this "
+            "out-of-character premise direction (express it organically through the "
+            f"scene rather than echoing the wording verbatim): {request_text}"
+        )
+
+        compiled = await self._compile_opening_prompt(
+            state,
+            opening_block_id="engine_opening_rewrite",
+            opening_block_name="Opening Rewrite Task",
+            opening_block_text="\n\n".join(parts),
+            user_message=user_message,
+            scenario_data=scenario_data,
+            voice=voice,
+        )
+
         return await self.llm.generate_story_from_messages(
-            messages, streaming_callback,
+            compiled["messages"], streaming_callback,
             inspector_ctx={"call_type": "storyteller", "step": "rewrite_start_message"},
             reasoning_callback=self.sdk.ui.emit_reasoning_token,
         )
