@@ -238,3 +238,26 @@ def test_variable_scope_notice_covers_supported_legacy_argument_syntax(text):
 def test_malformed_imports_raise_client_errors(raw):
     with pytest.raises(ValueError):
         SillyTavernImporter().import_preset(raw)
+
+
+def test_conditionals_shorthand_vars_and_assistant_prefill_warning():
+    result = SillyTavernImporter().import_preset({
+        "prompts": [
+            prompt("setup", "{{.custom-rule = Keep it grounded.}}{{setvar::dice::{{roll::1d20}}}}"),
+            prompt(
+                "logic_core",
+                "{{#if .custom-rule}}Rule: {{.custom-rule}}{{newline}}{{/if}}Roll: {{getvar::dice}}",
+                role="assistant",
+                injection_position=1,
+                injection_depth=0,
+            ),
+            prompt("disabled_asst", "Disabled assistant.", role="assistant", enabled=False),
+        ],
+    })
+    assert "unsupported_macros_removed" not in codes(result)
+    assert "macro_validation" not in codes(result)
+    assert "variables_not_persistent" in codes(result)
+    asst_warnings = [w for w in result["warnings"] if w["code"] == "assistant_prefill_strict_mode"]
+    assert len(asst_warnings) == 1
+    assert asst_warnings[0]["block_id"] == "logic_core"
+

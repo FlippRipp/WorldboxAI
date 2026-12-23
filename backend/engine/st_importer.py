@@ -23,7 +23,11 @@ CATEGORY_KEYWORDS = {
 SECTION_PATTERN = re.compile(r"^=+.*=+$")
 ST_GENERATION_TRIGGERS = {"normal", "continue", "swipe", "regenerate", "quiet", "impersonate"}
 UNAVAILABLE_GENERATION_TRIGGERS = {"swipe", "quiet", "impersonate"}
-LOCAL_VARIABLE_PATTERN = re.compile(r"\{\{\s*(?:setvar|getvar|addvar|incvar|decvar)(?=\s|:|\}\})", re.IGNORECASE)
+LOCAL_VARIABLE_PATTERN = re.compile(
+    r"\{\{\s*(?:setvar|getvar|addvar|incvar|decvar)(?=\s|:|\}\})"
+    r"|\{\{\s*\.[A-Za-z_][A-Za-z0-9_-]*(?:\s*=|\s*\}\})",
+    re.IGNORECASE,
+)
 
 
 class SillyTavernImporter:
@@ -132,6 +136,11 @@ class SillyTavernImporter:
                 diagnostics.append(self._warning(
                     "inline_styles_unsupported",
                     "Arbitrary inline HTML styles are removed by the story renderer; this block's custom layout will not be reproduced.",
+                ))
+            if block["enabled"] and block["role_type"] == "assistant":
+                diagnostics.append(self._warning(
+                    "assistant_prefill_strict_mode",
+                    "This block uses the assistant role (prefill). If Strict Post-Processing is enabled for providers like Gemini or Claude, Worldbox skips assistant-role prompt blocks; switch it to a system-role twin or change its role to system if needed.",
                 ))
             uses_variables = uses_variables or bool(LOCAL_VARIABLE_PATTERN.search(cleaned_content))
             blocks.append(block)

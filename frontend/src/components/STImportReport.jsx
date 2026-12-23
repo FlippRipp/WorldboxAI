@@ -32,7 +32,7 @@ export default function STImportReport({ report, onAdd, onClose }) {
         <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
           <p className="text-sm">{stats.imported || 0} blocks {report.applied ? 'added to your draft' : 'ready to add'} · {stats.skipped || 0} skipped · {stats.total || 0} preset entries</p>
           <div className="rounded-lg bg-emerald-950/40 border border-emerald-800 p-3 text-sm text-emerald-100">
-            Comments are cleaned. Supported variables and dice run when the prompt is built. Block order, enabled states, and supported action restrictions are preserved. Collapsible panels and supported dialogue colors render in chat.
+            Comments are cleaned. Supported variables, conditionals (<code>{'{{#if}}'}</code>), and dice run when the prompt is built. System prompts are placed before Chat History while keeping block order, enabled states, and supported action restrictions. Leading <code>&lt;think&gt;</code>/<code>&lt;thinking&gt;</code>/<code>&lt;thought&gt;</code> blocks fold into reasoning, and collapsible panels and supported dialogue colors render in chat.
           </div>
           {warnings.length > 0 ? <section aria-label="Compatibility notices" className="space-y-3">
             <h4 className="font-semibold text-amber-200">Review {warnings.length} compatibility notices</h4>

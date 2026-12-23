@@ -15,13 +15,16 @@ from typing import Any
 
 
 SUPPORTED_ST_MACROS = frozenset({
-    "setvar", "getvar", "addvar", "incvar", "decvar", "roll", "user", "trim", "noop",
+    "setvar", "getvar", "addvar", "incvar", "decvar", "roll", "user", "trim", "noop", "newline",
+    ".setvar", ".getvar",
 })
 MAX_MACRO_DEPTH = 128
 MAX_DICE_PER_ROLL = 1000
 MAX_DIE_SIDES = 2_147_483_647
 _DICE = re.compile(r"(?:(\d+)\s*)?[dD]\s*(\d+)(?:\s*([+-])\s*(\d+))?\Z")
 _NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)\Z")
+_SHORTHAND_VAR = re.compile(r"^\.([A-Za-z_][A-Za-z0-9_-]*)(.*)\Z", re.DOTALL)
+_IF_VAR_REF = re.compile(r"^\.([A-Za-z_][A-Za-z0-9_-]*)\Z")
 
 
 @dataclass
@@ -98,6 +101,18 @@ def _signature(macro: _Macro) -> tuple[str, list[list[Any]]]:
         return "///", []
     if leading.startswith("//"):
         return "//", [[leading[2:], *macro.parts[1:]]]
+    # SillyTavern Experimental Macro Engine local-variable shorthand:
+    # {{.var}} reads and {{.var = value}} assigns while preserving case.
+    if leading.startswith("."):
+        shorthand = _SHORTHAND_VAR.match(leading)
+        if shorthand:
+            var_name = shorthand.group(1)
+            remainder = shorthand.group(2)
+            rest_lstrip = remainder.lstrip()
+            if rest_lstrip.startswith("="):
+                return ".setvar", [[var_name], [rest_lstrip[1:], *macro.parts[1:]]]
+            if not rest_lstrip and len(macro.parts) == 1:
+                return ".getvar", [[var_name]]
     # ST permits spaces after a scoped tag's closing/preserve-space flag.
     leading = re.sub(r"^([/#])\s+", r"\1", leading)
     match = re.match(r"([^\s:]+)(.*)\Z", leading, re.DOTALL)
@@ -151,6 +166,23 @@ def _plain(parts: list[Any]) -> str:
     return "".join(part if isinstance(part, str) else "{{macro}}" for part in parts)
 
 
+def _is_truthy(value: str) -> bool:
+    return value.strip().lower() not in {"", "0", "false"}
+
+
+def _trim_literal_edges(parts: list[Any]) -> list[Any]:
+    """Trim surrounding whitespace on literal argument edges without stripping
+    intentional whitespace returned by nested macros such as {{newline}}."""
+    if not parts:
+        return []
+    trimmed = list(parts)
+    if isinstance(trimmed[0], str):
+        trimmed[0] = trimmed[0].lstrip()
+    if isinstance(trimmed[-1], str):
+        trimmed[-1] = trimmed[-1].rstrip()
+    return trimmed
+
+
 class _Processor:
     def __init__(self, mode: str, context: STMacroContext | None = None):
         self.mode = mode
@@ -161,6 +193,71 @@ class _Processor:
         self.diagnostics.add(name)
         if self.context is not None:
             self.context._warn(message)
+
+    def _find_top_level_else(self, parts: list[Any], start: int, end: int, pairs: dict[int, int]) -> int | None:
+        cursor = start
+        while cursor < end:
+            if cursor in pairs:
+                cursor = pairs[cursor] + 1
+                continue
+            part = parts[cursor]
+            if isinstance(part, _Macro) and part.closed:
+                name, args = _signature(part)
+                if name == "else" and not args:
+                    return cursor
+            cursor += 1
+        return None
+
+    def _parse_if_condition(self, args: list[list[Any]]) -> tuple[str, Any, bool] | None:
+        """Validate and classify a {{#if ...}} condition.
+
+        Returns ``(kind, payload, negate)`` where ``kind`` is one of:
+        - ``"var"``: local variable lookup (``payload`` is variable name)
+        - ``"literal"``: boolean literal (``payload`` is bool)
+        - ``"expr"``: nested macro expression (``payload`` is part list)
+        or ``None`` when the condition syntax is unsupported.
+        """
+        if len(args) != 1 or not args[0]:
+            return None
+        cond_parts = _trim_literal_edges(args[0])
+        has_macro = any(isinstance(p, _Macro) for p in cond_parts)
+        if not has_macro:
+            raw = "".join(cond_parts).strip()
+            if not raw:
+                return None
+            negate = False
+            if raw.startswith("!"):
+                negate = True
+                raw = raw[1:].strip()
+            var_match = _IF_VAR_REF.match(raw)
+            if var_match:
+                return "var", var_match.group(1), negate
+            lowered = raw.lower()
+            if lowered in {"true", "1"}:
+                return "literal", True, negate
+            if lowered in {"false", "0"}:
+                return "literal", False, negate
+            return None
+        negate = False
+        expr_parts = list(cond_parts)
+        if isinstance(expr_parts[0], str):
+            stripped = expr_parts[0].lstrip()
+            if stripped.startswith("!"):
+                negate = True
+                expr_parts[0] = stripped[1:].lstrip()
+        return "expr", expr_parts, negate
+
+    def _eval_if_condition(self, parsed: tuple[str, Any, bool], depth: int) -> bool:
+        assert self.context is not None
+        kind, payload, negate = parsed
+        if kind == "var":
+            truthy = _is_truthy(self.context.variables.get(payload, ""))
+        elif kind == "literal":
+            truthy = bool(payload)
+        else:
+            rendered = self.process(payload, depth + 1)
+            truthy = _is_truthy(rendered)
+        return (not truthy) if negate else truthy
 
     def process(self, parts: list[Any], depth: int = 0) -> str:
         pairs = _scope_pairs(parts)
@@ -193,9 +290,36 @@ class _Processor:
                 self.warning("<nesting limit>", f"SillyTavern macro nesting exceeds {MAX_MACRO_DEPTH}; the expression was removed.")
                 index = end + 1 if end is not None else index + 1
                 continue
+            if end is not None and name == "#if":
+                parsed_cond = self._parse_if_condition(args)
+                if parsed_cond is None:
+                    self.warning(name, "Conditional SillyTavern macro '#if' has an unsupported condition and was removed.")
+                    if self.mode == "clean":
+                        output.append("{{" + self.process(part.parts, depth + 1) + "}}")
+                        output.append(self.process(parts[index + 1:end], depth + 1))
+                        output.append("{{" + self.process(parts[end].parts, depth + 1) + "}}")
+                    index = end + 1
+                    continue
+                else_idx = self._find_top_level_else(parts, index + 1, end, pairs)
+                then_parts = parts[index + 1:else_idx] if else_idx is not None else parts[index + 1:end]
+                else_parts = parts[else_idx + 1:end] if else_idx is not None else None
+                if self.mode != "render":
+                    output.append("{{" + self.process(part.parts, depth + 1) + "}}")
+                    output.append(self.process(then_parts, depth + 1))
+                    if else_parts is not None:
+                        output.append("{{else}}")
+                        output.append(self.process(else_parts, depth + 1))
+                    output.append("{{" + self.process(parts[end].parts, depth + 1) + "}}")
+                else:
+                    if self._eval_if_condition(parsed_cond, depth):
+                        output.append(self.process(then_parts, depth + 1))
+                    elif else_parts is not None:
+                        output.append(self.process(else_parts, depth + 1))
+                index = end + 1
+                continue
             if end is not None:
-                # Scoped comments are supported; other scoped commands are not
-                # equivalent to the inline subset implemented here.
+                # Scoped comments and {{#if}} are supported; other scoped commands
+                # are not equivalent to the inline subset implemented here.
                 self.warning(name, f"Scoped SillyTavern macro '{name}' is unsupported and was removed.")
                 if self.mode == "clean":
                     output.append("{{" + self.process(part.parts, depth + 1) + "}}")
@@ -212,14 +336,21 @@ class _Processor:
             if name in {"trim", "noop"}:
                 index += 1
                 continue
+            if name == "newline":
+                output.append("\n" if self.mode == "render" else "{{" + self.process(part.parts, depth + 1) + "}}")
+                index += 1
+                continue
             if name == "user":
                 output.append(self.context.player_name if self.context and self.context.player_name is not None else "${player_name}")
             elif self.mode != "render":
                 output.append("{{" + self.process(part.parts, depth + 1) + "}}")
             else:
                 assert self.context is not None
-                values = [self.process(arg, depth + 1).strip() for arg in args]
-                output.append(self.context._evaluate(name, values))
+                eval_name = "setvar" if name == ".setvar" else ("getvar" if name == ".getvar" else name)
+                values = [self.process(_trim_literal_edges(arg), depth + 1) for arg in args]
+                if eval_name in {"setvar", "getvar", "addvar", "incvar", "decvar"} and values:
+                    values[0] = values[0].strip()
+                output.append(self.context._evaluate(eval_name, values))
             index += 1
         return "".join(output)
 

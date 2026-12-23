@@ -30,19 +30,38 @@ def _llm_debug():
     return os.getenv("LLM_DEBUG", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-_THINK_RE = re.compile(r"^\s*<think>(.*?)</think>\s*", re.IGNORECASE | re.DOTALL)
+_THINK_RE = re.compile(
+    r"^\s*<(think|thinking|thought|thoughts|logic_core)\b[^>]*>(.*?)</\1\s*>\s*",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _split_think(content: str, reasoning: str) -> tuple[str, str]:
     """Some models emit their chain-of-thought as a separate reasoning channel
-    (``delta.reasoning_content``); others wrap it in a leading ``<think>...</think>``
-    block inside the normal content. When no separate reasoning was captured, pull a
-    leading think-block out of the content so the narration stays clean."""
-    if not reasoning and content:
-        m = _THINK_RE.match(content)
-        if m:
-            return content[m.end():], m.group(1).strip()
-    return content, reasoning
+    (``delta.reasoning_content``); others wrap it in a leading ``<think>...</think>``,
+    ``<thinking>...</thinking>``, or ``<thought>...</thought>`` block inside the
+    normal content. Pull any leading reasoning blocks out of the content so the
+    narration and chat history stay clean."""
+    if not content:
+        return content, reasoning
+    extracted: list[str] = []
+    remaining = content
+    while True:
+        m = _THINK_RE.match(remaining)
+        if not m:
+            break
+        block = m.group(2).strip()
+        if block:
+            extracted.append(block)
+        remaining = remaining[m.end():]
+    if not extracted:
+        return content, reasoning
+    merged_extracted = "\n\n".join(extracted)
+    if not reasoning:
+        return remaining, merged_extracted
+    if merged_extracted not in reasoning:
+        return remaining, f"{reasoning.rstrip()}\n\n{merged_extracted}"
+    return remaining, reasoning
 
 
 def _llm_log_req(tag, model, messages, extra=""):

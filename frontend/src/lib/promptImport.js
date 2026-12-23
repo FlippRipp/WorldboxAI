@@ -15,5 +15,29 @@ export function appendImportedBlocks(existing, imported) {
     reservedIds.add(id);
     return { ...block, id };
   });
-  return [...existing, ...additions];
+
+  const chatHistoryIndex = existing.findIndex((block) => block.type === 'chat_history');
+  if (chatHistoryIndex === -1) {
+    return [...existing, ...additions];
+  }
+
+  // Place imported system_relative blocks before chat_history so they stay in
+  // the prompt prefix (preserving prompt caching and proper role ordering),
+  // while keeping chat_injection blocks after chat_history so ST macro
+  // variables defined in system blocks are already set when injections run.
+  const preHistory = [];
+  const postHistory = [];
+  for (const block of additions) {
+    if (block.placement === 'chat_injection') {
+      postHistory.push(block);
+    } else {
+      preHistory.push(block);
+    }
+  }
+  return [
+    ...existing.slice(0, chatHistoryIndex),
+    ...preHistory,
+    ...existing.slice(chatHistoryIndex),
+    ...postHistory,
+  ];
 }

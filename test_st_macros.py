@@ -177,3 +177,72 @@ def test_large_plain_text_and_stored_templates_are_not_truncated():
 def test_inspection_does_not_report_macros_hidden_in_comments_or_execute_rolls():
     text = "{{// note {{getglobalvar::x}}}}{{setvar::x::{{roll::d6}}}}{{unknown::value}}"
     assert inspect_st_macros(text) == ["unknown"]
+
+
+def test_if_conditionals_support_truthiness_negation_else_and_nesting():
+    template = (
+        "{{setvar::flag::active}}"
+        "{{setvar::empty::}}"
+        "{{#if .flag}}ON{{else}}OFF{{/if}}|"
+        "{{#if !.empty}}EMPTY{{else}}NOT_EMPTY{{/if}}|"
+        "{{#if .unset}}NEVER{{setvar::side::bad}}{{else}}FALLBACK{{/if}}|"
+        "{{#if .flag}}{{#if !.missing}}NESTED{{else}}WRONG{{/if}}{{/if}}"
+    )
+    cleaned, issues = clean_st_import_text(template)
+    assert issues == []
+    assert "{{#if .flag}}" in cleaned and "{{else}}" in cleaned and "{{/if}}" in cleaned
+
+    context = STMacroContext()
+    assert context.render(cleaned) == "ON|EMPTY|FALLBACK|NESTED"
+    assert "side" not in context.variables
+    assert context.warnings == []
+
+
+def test_if_treats_zero_and_false_as_falsy_and_rejects_unsupported_conditions():
+    context = STMacroContext()
+    text = (
+        "{{setvar::zero::0}}{{setvar::no::false}}{{setvar::yes::1}}"
+        "{{#if .zero}}A{{else}}B{{/if}}"
+        "{{#if .no}}C{{else}}D{{/if}}"
+        "{{#if .yes}}E{{else}}F{{/if}}"
+    )
+    assert context.render(text) == "BDE"
+    assert context.warnings == []
+
+    bad = "X{{#if foo == bar}}hidden {{setvar::bad::1}}{{/if}}Y"
+    assert clean_st_import_text(bad) == ("XY", ["#if"])
+    ctx2 = STMacroContext()
+    assert ctx2.render(bad) == "XY"
+    assert ctx2.variables == {}
+
+
+def test_shorthand_local_vars_preserve_case_and_hyphens():
+    text = (
+        "{{.player-instructions =\nWrite in third person.\n}}"
+        "{{.empty-note =\n\n}}"
+        "{{#if .player-instructions}}{{getvar::player-instructions}}{{/if}}"
+        "{{#if .empty-note}}SHOULD_NOT_SHOW{{/if}}"
+        "|{{.player-instructions}}"
+    )
+    cleaned, issues = clean_st_import_text(text)
+    assert issues == []
+    context = STMacroContext()
+    assert context.render(cleaned) == "Write in third person.|Write in third person."
+    assert context.variables["player-instructions"] == "Write in third person."
+    assert context.variables["empty-note"] == ""
+    assert context.warnings == []
+
+
+def test_newline_macro_survives_setvar_edge_trimming():
+    text = (
+        "{{setvar::lines::{{getvar::lines}}- First{{newline}}}}"
+        "{{setvar::lines::{{getvar::lines}}- Second{{newline}}}}"
+        "{{getvar::lines}}END"
+    )
+    cleaned, issues = clean_st_import_text(text)
+    assert issues == []
+    context = STMacroContext()
+    context.variables["lines"] = ""
+    assert context.render(cleaned) == "- First\n- Second\nEND"
+    assert context.warnings == []
+

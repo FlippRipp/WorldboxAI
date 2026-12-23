@@ -52,3 +52,22 @@ test('repeated imports remain valid without replacing earlier imports', () => {
     ['Variant one.', 'Variant two.', 'Variant one.', 'Variant two.', 'Variant one.', 'Variant two.']);
   assert.deepEqual(third.map((item) => item.enabled), [false, true, false, true, false, true]);
 });
+
+test('places imported system_relative blocks before chat_history and chat_injection blocks after', () => {
+  const existing = [
+    { id: 'world_rules_context', type: 'world_context', placement: 'system_relative', enabled: true, config: {} },
+    { id: 'chat_history', type: 'chat_history', placement: 'system_relative', enabled: true, config: {} },
+  ];
+  const imported = [
+    { id: 'main', type: 'static_text', placement: 'system_relative', enabled: true, config: { text: 'Main' } },
+    { id: 'style', type: 'static_text', placement: 'system_relative', enabled: true, config: { text: 'Style' } },
+    { id: 'gate', type: 'static_text', placement: 'chat_injection', depth: 0, enabled: true, config: { text: 'Gate' } },
+  ];
+  const result = appendImportedBlocks(existing, imported);
+
+  assert.deepEqual(
+    result.map((item) => item.id),
+    ['world_rules_context', 'main', 'style', 'chat_history', 'gate'],
+  );
+});
+
