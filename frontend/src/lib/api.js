@@ -1,5 +1,26 @@
 const API = '';
 
+function formatErrorDetail(detail, fallback) {
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    return detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const msg = item.msg || item.message;
+          const loc = Array.isArray(item.loc) ? item.loc.filter((part) => part !== 'body').join('.') : '';
+          if (msg) return loc ? `${loc}: ${msg}` : msg;
+        }
+        return JSON.stringify(item);
+      })
+      .join('; ');
+  }
+  if (detail && typeof detail === 'object') {
+    return detail.message || detail.msg || JSON.stringify(detail);
+  }
+  return fallback || 'Request failed';
+}
+
 async function request(path, options = {}) {
   const res = await fetch(`${API}${path}`, {
     headers: { 'Content-Type': 'application/json', ...options.headers },
@@ -7,14 +28,14 @@ async function request(path, options = {}) {
   });
   if (!res.ok) {
     const error = await res.json().catch(() => ({}));
-    throw new ApiError(res.status, error.detail || res.statusText, error);
+    throw new ApiError(res.status, formatErrorDetail(error.detail, res.statusText), error);
   }
   return res.json();
 }
 
 export class ApiError extends Error {
   constructor(status, detail, payload = null) {
-    super(detail);
+    super(formatErrorDetail(detail, `HTTP ${status}`));
     this.status = status;
     this.payload = payload;
     this.refusal = payload?.refusal || null;

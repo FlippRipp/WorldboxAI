@@ -822,7 +822,12 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
     reader.onload = (evt) => {
       try {
         const imported = JSON.parse(evt.target.result);
-        if (!Array.isArray(imported)) throw new Error('Not a valid pipeline array.');
+        if (!Array.isArray(imported)) {
+          if (imported && typeof imported === 'object' && Array.isArray(imported.prompts)) {
+            throw new Error('This looks like a SillyTavern preset. Use "Import ST" instead of "Import".');
+          }
+          throw new Error('Not a valid Worldbox pipeline array.');
+        }
         if (confirm(`Import ${imported.length} prompt blocks? This replaces the current draft.`)) {
           setDraft(cloneBlocks(imported));
           setHasUnsavedChanges(true);
@@ -843,6 +848,9 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
     reader.onload = async (evt) => {
       try {
         const raw = JSON.parse(evt.target.result);
+        if (Array.isArray(raw)) {
+          throw new Error('This is a Worldbox pipeline array, not a SillyTavern preset. Use "Import" instead of "Import ST".');
+        }
         const result = await api.importSillyTavernPreset(raw);
         setImportReport({ ...result, fileName: file.name, applied: false });
         setShowImportReport(true);

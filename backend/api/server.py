@@ -1014,7 +1014,11 @@ async def template_to_block(template_id: str, body: dict = None):
 
 
 @app.post("/api/prompts/import-sillytavern")
-async def import_sillytavern_preset(body: dict):
+async def import_sillytavern_preset(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Request body must be valid JSON.")
     try:
         result = st_importer.import_preset(body)
         return result
