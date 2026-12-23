@@ -41,7 +41,7 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   }
 });
 
-export function renderMarkdown(text) {
+export function renderMarkdown(text, { streaming = false } = {}) {
   if (!text) return '';
-  return DOMPurify.sanitize(parseStoryMarkdown(text), PURIFY_CONFIG);
+  return DOMPurify.sanitize(parseStoryMarkdown(text, { streaming }), PURIFY_CONFIG);
 }

@@ -107,3 +107,33 @@ test('color validation rejects executable, resource, and arbitrary CSS values', 
   assert.equal(dialogueColorFromStyle('color:cyan; color:var(--evil)'), null);
   assert.equal(dialogueColorFromStyle('background-color:cyan'), null);
 });
+
+test('hidden HTML comments stay invisible while streaming and resume after closing delimiter', () => {
+  const full = 'You step into the courtyard.\n\n<!-- Hidden note: the goddess is a sheltered girl.\n\nShe has never left the shrine. -->\n\nA lantern flickers ahead.';
+  const commentStart = full.indexOf('<!--');
+  const commentEnd = full.indexOf('-->') + 3;
+
+  // Every streaming prefix from `<` through the character right before `-->` completes
+  // must hide the entire comment (including across blank lines) and show only prior prose.
+  for (let i = commentStart + 1; i < commentEnd; i += 1) {
+    const prefix = full.slice(0, i);
+    const html = parseStoryMarkdown(prefix, { streaming: true });
+    assert.equal(html, '<p>You step into the courtyard.</p>\n', `leaked at prefix len ${i}: ${JSON.stringify(prefix.slice(commentStart))}`);
+  }
+
+  // Once `-->` closes and subsequent prose streams in, visible narration resumes immediately.
+  const resumed = parseStoryMarkdown(full, { streaming: true });
+  assert.equal(resumed, '<p>You step into the courtyard.</p>\n<p>A lantern flickers ahead.</p>\n');
+
+  // Inline comments disappear cleanly without breaking the paragraph.
+  assert.equal(
+    parseStoryMarkdown('You pause. <!-- secret trait --> A bell chimes.'),
+    '<p>You pause.  A bell chimes.</p>\n',
+  );
+
+  // Finished messages keep literal trailing `<` when not streaming, and code blocks preserve literal comments.
+  assert.match(parseStoryMarkdown('2 <', { streaming: false }), /&lt;/);
+  const codeHtml = parseStoryMarkdown('`<!-- literal -->`\n\n```html\n<!-- fenced -->\n```', { streaming: true });
+  assert.match(codeHtml, /&lt;!-- literal --&gt;/);
+  assert.match(codeHtml, /&lt;!-- fenced --&gt;/);
+});

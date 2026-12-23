@@ -2,7 +2,7 @@ import { useMemo, useCallback } from 'react';
 import { renderMarkdown } from '../../lib/markdown';
 
 export default function MarkdownRenderer({ content, streaming = false }) {
-  const html = useMemo(() => renderMarkdown(content), [content]);
+  const html = useMemo(() => renderMarkdown(content, { streaming }), [content, streaming]);
 
   // Copy buttons are rendered inside the sanitized HTML, so handle their
   // clicks by delegation instead of wiring listeners into the DOM per render.

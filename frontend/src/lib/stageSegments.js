@@ -24,9 +24,13 @@ const NON_COLOR_HTML_TAGS = new Set([
 // Remove collapsed state/tracker containers (<details>, <internal_states>) so
 // raw tracker markup never plays across the centered reading stage; those blocks
 // remain inspectable in the History log.
-export function stripStageHiddenBlocks(raw) {
+export function stripStageHiddenBlocks(raw, { isComplete = true } = {}) {
   if (!raw) return '';
-  return String(raw).replace(STATE_BLOCK_RE, '\n\n').replace(/\r\n/g, '\n');
+  let cleaned = String(raw).replace(STATE_BLOCK_RE, '\n\n').replace(/\r\n/g, '\n');
+  if (!isComplete) {
+    cleaned = cleaned.replace(/<!?-?$/, '');
+  }
+  return cleaned;
 }
 
 function endsWithAbbreviation(sliceBeforeDot) {
@@ -67,7 +71,7 @@ function makeCloseColorTag(openTagFull, tagHead) {
  * styling renders identically on every card.
  */
 export function splitStageSentences(rawText, { isComplete = true } = {}) {
-  const cleaned = stripStageHiddenBlocks(rawText);
+  const cleaned = stripStageHiddenBlocks(rawText, { isComplete });
   if (!cleaned.trim()) return [];
 
   const segments = [];

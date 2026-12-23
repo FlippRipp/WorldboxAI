@@ -38,3 +38,18 @@ test('strips hidden details and internal_states blocks cleanly', () => {
   assert.equal(segs.length, 1);
   assert.equal(segs[0].text, 'Warm candlelight spilled across the table.');
 });
+
+test('holds back partial and unclosed HTML comments during stage streaming until closed', () => {
+  const full = 'You step into the hall.\n\n<!-- Hidden note: deferred trait. -->\n\nA bell tolls.';
+  const start = full.indexOf('<!--');
+  const end = full.indexOf('-->') + 3;
+
+  for (let i = start + 1; i < end; i += 1) {
+    const segs = splitStageSentences(full.slice(0, i), { isComplete: false });
+    assert.equal(segs.length, 1);
+    assert.equal(segs[0].text, 'You step into the hall.');
+  }
+
+  const finalSegs = splitStageSentences(full, { isComplete: true });
+  assert.deepEqual(finalSegs.map((s) => s.text), ['You step into the hall.', 'A bell tolls.']);
+});

@@ -386,6 +386,20 @@ def test_opening_pipeline_respects_strict_post_processing_and_lorebook_without_e
     assert "Keep shrine terminology archaic." in messages[1]["content"]
     assert "<story_style>" in messages[1]["content"]
     assert "the goddess is a sheltered girl" in messages[1]["content"]
+    assert "<!--" in messages[0]["content"]
+    assert "Do NOT shoehorn off-screen characters" in messages[0]["content"]
+
+
+def test_strip_html_comments_removes_hidden_notes_without_touching_prose():
+    from backend.engine.graph import _strip_html_comments
+
+    text = (
+        "Rain taps on the shrine eaves.\n\n"
+        "<!-- Hidden note: the goddess is a sheltered girl who has never left the sanctum. -->"
+    )
+    assert _strip_html_comments(text) == "Rain taps on the shrine eaves."
+    assert _strip_html_comments("Opening prose.\n\n<!-- unclosed hidden note") == "Opening prose."
+    assert _strip_html_comments("Plain prose without comments.") == "Plain prose without comments."
 
 
 def set_env(name: str, value: str | None):

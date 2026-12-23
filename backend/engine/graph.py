@@ -22,8 +22,19 @@ import asyncio
 import inspect
 import json
 import os
+import re
 
 VETO_MAX_RETRIES = 3
+
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?(?:-->|$)")
+
+
+def _strip_html_comments(text: str) -> str:
+    """Remove hidden HTML comments (e.g. deferred OOC continuity notes) before
+    passing story prose to Reader extraction or Librarian memory summaries."""
+    if not text or "<!--" not in text:
+        return text
+    return _HTML_COMMENT_RE.sub("", text).strip()
 
 # Player-identity fields modules may write back via the sanctioned
 # ``character_update`` result key (collected by the librarian node and the
@@ -905,19 +916,33 @@ class EngineGraph:
             "through how they speak, react, or keep their space rather than announcing "
             "'a sheltered girl'). Respect point-of-view knowledge — narrate only what the "
             "protagonist would actually perceive or know in the moment rather than dumping "
-            "hidden facts as omniscient exposition."
+            "hidden facts as omniscient exposition.\n"
+            "Deferred & off-screen details: Only weave into the visible opening prose the "
+            "parts of the player's direction that naturally belong in this opening scene. "
+            "Do NOT shoehorn off-screen characters, unrevealed traits/backstory, or future "
+            "twists into the opening or warp the starting location just to force them on "
+            "screen. Whenever any part of the player's direction does not naturally fit in "
+            "the opening scene yet (or involves hidden facts the protagonist would not know "
+            "on sight), preserve it in a concise out-of-character continuity note inside a "
+            "hidden HTML comment at the very end of your response (e.g. "
+            "<!-- Hidden note: ... -->). It stays invisible to the player while keeping "
+            "future turns faithful to those details."
         )
         style_rules = (
             "Follow the active writing style, formatting rules, and the narrative "
             "perspective and tense specified in <story_style>. Output only the rewritten "
-            "opening as narrative prose — no preamble, meta-commentary, lists, or XML tags."
+            "opening as narrative prose (plus an optional trailing <!-- ... --> continuity "
+            "comment if needed for deferred/hidden details) — no preamble, meta-commentary, "
+            "lists, or XML tags."
         )
         parts.append(f"<instructions>\n{mode_guidance}\n\n{immersion_rules}\n\n{style_rules}\n</instructions>")
 
         user_message = (
             "Begin the story by rewriting the opening scene to incorporate this "
-            "out-of-character premise direction (express it organically through the "
-            f"scene rather than echoing the wording verbatim): {request_text}"
+            "out-of-character premise direction (express visible elements organically "
+            "without echoing the wording verbatim, and keep off-screen, hidden, or "
+            f"later-story details in a trailing <!-- ... --> note instead of forcing them "
+            f"into the opening scene): {request_text}"
         )
 
         compiled = await self._compile_opening_prompt(
@@ -1368,7 +1393,7 @@ class EngineGraph:
                 state_pronoun_grounding(state, settings=getattr(self, "settings", None))
             )
 
-        latest_story = state["history"][-1]
+        latest_story = _strip_html_comments(state["history"][-1])
 
         reader_active = state.get("module_configs", {}).get("__active_modules__")
         reader_active_set = set(reader_active) if isinstance(reader_active, list) else None
@@ -1519,7 +1544,9 @@ class EngineGraph:
         if turn % frequency == 0 and history:
             print(f"\n[Node: Librarian] Summarizing recent history at turn {turn} (frequency={frequency})...")
             chunk_size = min(self.settings.get("librarian.chunk_size"), len(history))
-            recent_texts = history[-chunk_size:]
+            recent_texts = [
+                cleaned for cleaned in (_strip_html_comments(t) for t in history[-chunk_size:]) if cleaned
+            ]
             combined_text = "\n".join(recent_texts)
             if turn <= 0:
                 # Post-intro pass: the opening scene is turn 0, not a span.

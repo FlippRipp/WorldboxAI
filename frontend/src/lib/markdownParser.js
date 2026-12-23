@@ -153,6 +153,77 @@ md.use({
   },
 });
 
-export function parseStoryMarkdown(text) {
-  return md.parse(text);
+// Strip HTML comments (<!-- ... -->) outside fenced code blocks and inline
+// code spans. An unclosed comment suppresses everything through the end of the
+// string so hidden continuity notes never flash while streaming (even across
+// blank lines) and resume cleanly once `-->` arrives. When `streaming` is true,
+// a trailing partial opener (`<`, `<!`, `<!-`) at EOF is also held back.
+export function stripHiddenComments(src, { streaming = false } = {}) {
+  if (!src) return '';
+  const text = String(src);
+  const tokens = /^ {0,3}(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|<!--/gm;
+  let out = '';
+  let cursor = 0;
+  let fence = null;
+  let token;
+
+  while ((token = tokens.exec(text))) {
+    if (fence) {
+      if (token[1] && token[1][0] === fence[0] && token[1].length >= fence.length && !token[2].trim()) {
+        fence = null;
+      }
+      continue;
+    }
+
+    if (token[1]) {
+      fence = token[1];
+      continue;
+    }
+
+    if (token[3]) {
+      const paragraph = text.slice(tokens.lastIndex).split(/\n[ \t]*\n/, 1)[0];
+      for (const closing of paragraph.matchAll(/`+/g)) {
+        if (closing[0].length === token[3].length) {
+          tokens.lastIndex += closing.index + closing[0].length;
+          break;
+        }
+      }
+      continue;
+    }
+
+    const start = token.index;
+    const closeIdx = text.indexOf('-->', tokens.lastIndex);
+    if (closeIdx === -1) {
+      out += text.slice(cursor, start).replace(/[ \t]+$/, '');
+      return out;
+    }
+
+    const end = closeIdx + 3;
+    const before = text.slice(cursor, start);
+    const lineStartMatch = /(?:^|\n)[ \t]*$/.exec(before);
+    const afterRest = text.slice(end);
+    const lineEndMatch = /^[ \t]*(?:\r?\n|$)/.exec(afterRest);
+
+    if (lineStartMatch && lineEndMatch) {
+      const leadLen = lineStartMatch[0].startsWith('\n')
+        ? lineStartMatch[0].length - 1
+        : lineStartMatch[0].length;
+      out += before.slice(0, before.length - leadLen);
+      cursor = end + lineEndMatch[0].length;
+    } else {
+      out += before;
+      cursor = end;
+    }
+    tokens.lastIndex = cursor;
+  }
+
+  let tail = text.slice(cursor);
+  if (streaming && !fence) {
+    tail = tail.replace(/<!?-?$/, '');
+  }
+  return out + tail;
+}
+
+export function parseStoryMarkdown(text, { streaming = false } = {}) {
+  return md.parse(stripHiddenComments(text, { streaming }));
 }
