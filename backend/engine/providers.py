@@ -1,3 +1,46 @@
+REASONING_EFFORT_OPTIONS = [
+    {"value": "", "label": "Model Default"},
+    {"value": "none", "label": "None (Off)"},
+    {"value": "minimal", "label": "Minimal"},
+    {"value": "low", "label": "Low"},
+    {"value": "medium", "label": "Medium"},
+    {"value": "high", "label": "High"},
+    {"value": "xhigh", "label": "Extra High"},
+    {"value": "max", "label": "Max"},
+]
+
+
+def _reasoning_effort_fields(
+    *,
+    storyteller_default: str = "",
+    reader_default: str = "",
+    module_fast_default: str = "",
+) -> dict:
+    return {
+        "storyteller_reasoning_effort": {
+            "type": "select",
+            "label": "Storyteller Thought Level",
+            "default": storyteller_default,
+            "options": REASONING_EFFORT_OPTIONS,
+            "description": "Thinking effort for Storyteller narration (and fallbacks). Unsupported levels map to the nearest level supported by the model.",
+        },
+        "reader_reasoning_effort": {
+            "type": "select",
+            "label": "Reader Thought Level",
+            "default": reader_default,
+            "options": REASONING_EFFORT_OPTIONS,
+            "description": "Thinking effort for Reader JSON extraction, memory summaries, and structured tasks.",
+        },
+        "module_fast_reasoning_effort": {
+            "type": "select",
+            "label": "Module Fast Thought Level",
+            "default": module_fast_default,
+            "options": REASONING_EFFORT_OPTIONS,
+            "description": "Thinking effort for lightweight background module and agent calls.",
+        },
+    }
+
+
 PROVIDERS = {
     "gemini": {
         "label": "Google Gemini",
@@ -85,6 +128,11 @@ PROVIDERS = {
                 "max": 32768,
                 "description": "Maximum tokens in the generated response.",
             },
+            **_reasoning_effort_fields(
+                storyteller_default="low",
+                reader_default="low",
+                module_fast_default="low",
+            ),
         },
         "presets": [
             {"label": "Gemini 2.5 Flash (Recommended)", "models": {"storyteller_model": "gemini/gemini-2.5-flash", "reader_model": "gemini/gemini-2.5-flash", "embedding_model": "gemini/gemini-embedding-001", "module_fast_model": "gemini/gemini-2.5-flash"}},
@@ -220,6 +268,7 @@ PROVIDERS = {
                 "max": 32768,
                 "description": "Maximum tokens in the generated response.",
             },
+            **_reasoning_effort_fields(),
         },
         "presets": [
             {"label": "Claude Sonnet 4 (Recommended)", "config": {"storyteller_model": "anthropic/claude-sonnet-4-20250514", "reader_model": "meta-llama/llama-4-maverick", "embedding_model": "google/text-embedding-004", "module_fast_model": "meta-llama/llama-4-maverick"}},
@@ -357,6 +406,7 @@ PROVIDERS = {
                 "max": 32768,
                 "description": "Maximum tokens in the generated response.",
             },
+            **_reasoning_effort_fields(),
         },
         "presets": [
             {"label": "Gemini 4 Argon (Recommended)", "config": {"storyteller_model": "google/gemini-4-argon", "reader_model": "google/gemini-4-argon", "embedding_model": "text-embedding-3-small", "module_fast_model": "google/gemini-4-argon"}},
@@ -450,6 +500,7 @@ PROVIDERS = {
                 "max": 32768,
                 "description": "Maximum tokens in the generated response.",
             },
+            **_reasoning_effort_fields(),
         },
         "presets": [
             {"label": "GPT-4o (Recommended)", "models": {"storyteller_model": "openai/gpt-4o", "reader_model": "openai/gpt-4o-mini", "embedding_model": "openai/text-embedding-3-small", "module_fast_model": "openai/gpt-4o-mini"}},
@@ -542,6 +593,7 @@ PROVIDERS = {
                 "max": 32768,
                 "description": "Maximum tokens in the generated response.",
             },
+            **_reasoning_effort_fields(),
         },
         "presets": [
             {"label": "DeepSeek Chat (Recommended)", "models": {"storyteller_model": "deepseek/deepseek-chat", "reader_model": "deepseek/deepseek-chat", "embedding_model": "", "module_fast_model": "deepseek/deepseek-chat"}},
@@ -634,6 +686,7 @@ PROVIDERS = {
                 "max": 32768,
                 "description": "Maximum tokens in the generated response.",
             },
+            **_reasoning_effort_fields(),
         },
         "presets": [
             {"label": "Claude Sonnet 4 (Recommended)", "models": {"storyteller_model": "anthropic/claude-sonnet-4-20250514", "reader_model": "anthropic/claude-haiku-4-20250514", "embedding_model": "", "module_fast_model": "anthropic/claude-haiku-4-20250514"}},

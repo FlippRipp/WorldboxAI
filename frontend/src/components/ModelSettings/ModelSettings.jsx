@@ -50,6 +50,33 @@ function FieldInput({ fieldKey, fdef, value, onChange, disabled }) {
     );
   }
 
+  if (fdef?.type === 'select') {
+    const options = fdef.options || [];
+    return (
+      <div>
+        <label className="text-sm text-gray-300">{label}</label>
+        {desc && <p className="text-xs text-gray-500 mb-1">{desc}</p>}
+        <select
+          aria-label={label}
+          value={value ?? fdef.default ?? ''}
+          onChange={(e) => onChange(fieldKey, e.target.value)}
+          disabled={disabled}
+          className={SELECT_CLASS}
+        >
+          {options.map((opt) => {
+            const optValue = typeof opt === 'object' ? opt.value : opt;
+            const optLabel = typeof opt === 'object' ? (opt.label ?? optValue) : opt;
+            return (
+              <option key={optValue} value={optValue}>
+                {optLabel}
+              </option>
+            );
+          })}
+        </select>
+      </div>
+    );
+  }
+
   return (
     <div>
       <label className="text-sm text-gray-300">{label}</label>
@@ -89,6 +116,12 @@ const MODEL_SLOTS = [
 ];
 
 const ROUTER_PROVIDERS = new Set(['openrouter', 'nanogpt']);
+
+const REASONING_KEYS = [
+  'storyteller_reasoning_effort',
+  'reader_reasoning_effort',
+  'module_fast_reasoning_effort',
+];
 
 const LLM_KEYS = ['temperature', 'top_p', 'max_output_tokens', 'retry_attempts', 'retry_delay_seconds'];
 
@@ -546,6 +579,32 @@ export default function ModelSettings({ onBack, embedded = false }) {
                 />
               )}
             </div>
+
+            {/* Thought Levels (per-slot reasoning effort) */}
+            {REASONING_KEYS.some((key) => fields[key]) && (
+              <div className="p-4 bg-gray-800/60 rounded-lg space-y-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-gray-300">Thought Levels</h3>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Control thinking depth independently for each model slot. Models that require thinking ignore None (Off) or keep their minimum level.
+                  </p>
+                </div>
+                {REASONING_KEYS.map((key) => {
+                  const fdef = fields[key];
+                  if (!fdef) return null;
+                  return (
+                    <FieldInput
+                      key={key}
+                      fieldKey={key}
+                      fdef={fdef}
+                      value={config[key]}
+                      onChange={handleFieldChange}
+                      disabled={false}
+                    />
+                  );
+                })}
+              </div>
+            )}
 
             {/* LLM Options */}
             <div className="p-4 bg-gray-800/60 rounded-lg space-y-4">

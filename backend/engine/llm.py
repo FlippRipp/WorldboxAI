@@ -380,6 +380,15 @@ class LLMService:
         #: chain-of-thought (surfaced in the LLM inspector). "" / "off" / "none"
         #: disables it. Only applied to models litellm reports as reasoning-capable.
         self._reasoning_effort = (os.getenv("LLM_REASONING_EFFORT", "low") or "").strip().lower()
+        #: Optional per-slot reasoning effort overrides configured via provider
+        #: settings ("storyteller", "reader", "module_fast"). ``None`` means
+        #: unset (fall back to ``_reasoning_effort``); ``""`` / ``"default"``
+        #: omits the parameter so the model uses its native default.
+        self._slot_reasoning_efforts: dict[str, str | None] = {
+            "storyteller": None,
+            "reader": None,
+            "module_fast": None,
+        }
         #: Cache of model -> reasoning-capable, so we don't re-query litellm (which
         #: logs a warning for unknown models) on every request.
         self._reasoning_support: dict[str, bool] = {}
@@ -462,7 +471,6 @@ class LLMService:
             "temperature": "_temperature",
             "top_p": "_top_p",
             "max_output_tokens": "_max_output_tokens",
-            "reasoning_effort": "_reasoning_effort",
         }
         for config_key, attr in mapping.items():
             val = config.get(config_key)
@@ -478,9 +486,22 @@ class LLMService:
                     val = float(val)
                 elif attr == "_max_output_tokens":
                     val = int(val)
-                elif attr == "_reasoning_effort":
-                    val = str(val).strip().lower()
                 setattr(self, attr, val)
+
+        # Reasoning effort settings must allow "" ("Model Default") to overwrite
+        # a previously configured non-empty level, so handle them outside the
+        # skip-empty loop above.
+        if "reasoning_effort" in config and config["reasoning_effort"] is not None:
+            self._reasoning_effort = str(config["reasoning_effort"]).strip().lower()
+        for slot_name, config_key in (
+            ("storyteller", "storyteller_reasoning_effort"),
+            ("reader", "reader_reasoning_effort"),
+            ("module_fast", "module_fast_reasoning_effort"),
+        ):
+            if config_key in config and config[config_key] is not None:
+                self._slot_reasoning_efforts[slot_name] = str(config[config_key]).strip().lower()
+            elif "reasoning_effort" in config:
+                self._slot_reasoning_efforts[slot_name] = None
 
         # Slots the provider config left empty must never keep another
         # provider's leftover/default model — degrade to this provider's
@@ -589,16 +610,102 @@ class LLMService:
             self._reasoning_support[model] = cached
         return cached
 
-    def _reasoning_kwargs(self, model: str) -> dict:
-        """Return litellm kwargs that ask the provider to emit its chain-of-thought
-        so the LLM inspector can show it. Empty when reasoning is disabled or the
-        model isn't reasoning-capable (passing it there would error the request)."""
-        effort = self._reasoning_effort
-        if not effort or effort in ("off", "none", "disable", "false"):
+    @staticmethod
+    def _merge_request_kwargs(target: dict, updates: dict) -> None:
+        """Merge provider/routing/reasoning kwargs into ``target`` without
+        clobbering nested ``extra_body`` keys (such as upstream provider pinning
+        combined with NanoGPT/OpenRouter reasoning controls)."""
+        if not updates:
+            return
+        for key, val in updates.items():
+            if key == "extra_body" and isinstance(val, dict) and isinstance(target.get("extra_body"), dict):
+                target["extra_body"] = {**target["extra_body"], **val}
+            else:
+                target[key] = val
+
+    def _resolve_reasoning_slot(
+        self,
+        model: str,
+        inspector_ctx: dict | None = None,
+        explicit_slot: str | None = None,
+    ) -> str:
+        """Determine which configured reasoning slot applies to a call
+        (``storyteller``, ``reader``, or ``module_fast``). Uses explicit slot
+        and ``inspector_ctx`` before falling back to model matching so slots
+        that share the same model ID stay independently controllable."""
+        if explicit_slot in ("storyteller", "reader", "module_fast"):
+            return explicit_slot
+
+        ctx = inspector_ctx or {}
+        call_type = str(ctx.get("call_type") or "").strip().lower()
+        step = str(ctx.get("step") or "").strip().lower()
+
+        if call_type in ("storyteller", "editor_agent", "world_ideation"):
+            return "storyteller"
+        if call_type == "module_fast":
+            return "module_fast"
+        if call_type in ("reader", "librarian", "character_build"):
+            return "reader"
+
+        if model and model in (self.storyteller_fallback_models or ()):
+            return "storyteller"
+
+        matches = [
+            slot
+            for slot, slot_model in (
+                ("storyteller", self.storyteller_model),
+                ("reader", self.reader_model),
+                ("module_fast", self.module_fast_model),
+            )
+            if model and slot_model and model == slot_model
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if call_type == "world_build" and step.startswith("agent:"):
+            return "storyteller"
+        return "reader"
+
+    def _effective_reasoning_effort(self, slot: str = "") -> str:
+        if slot in self._slot_reasoning_efforts and self._slot_reasoning_efforts[slot] is not None:
+            return self._slot_reasoning_efforts[slot] or ""
+        return self._reasoning_effort
+
+    def _reasoning_kwargs(self, model: str, slot: str = "") -> dict:
+        """Return litellm kwargs that configure reasoning effort for ``model``
+        and ``slot``. Empty when set to Model Default (``""`` / ``"default"``)
+        or legacy off values, or when a direct-provider model isn't reported as
+        reasoning-capable."""
+        if not model:
             return {}
+        effort = self._effective_reasoning_effort(slot)
+        if not effort or effort in ("default", "off", "disable", "false"):
+            return {}
+
+        m_lower = model.lower() if isinstance(model, str) else ""
+        # Router providers (NanoGPT / OpenRouter) handle model-agnostic effort
+        # levels and safely ignore reasoning params on non-reasoning models;
+        # LiteLLM's static supports_reasoning() map lags behind their catalogs
+        # and JSONProviderConfig drops top-level reasoning_effort for nano-gpt/.
+        if m_lower.startswith(("nano-gpt/", "nanogpt/")):
+            return {"extra_body": {"reasoning_effort": effort}}
+        if m_lower.startswith("openrouter/"):
+            return {"extra_body": {"reasoning": {"effort": effort}}}
+
         if not self._model_supports_reasoning(model):
             return {}
+        # LiteLLM's Google AI Studio adapter rejects "xhigh"/"max" with
+        # UnsupportedParamsError; clamp those to Gemini's top level ("high").
+        if m_lower.startswith("gemini/") and effort in ("xhigh", "max"):
+            effort = "high"
         return {"reasoning_effort": effort}
+
+    def _call_reasoning_kwargs(self, model: str, slot: str = "") -> dict:
+        """Invoke ``_reasoning_kwargs`` with slot support while staying
+        compatible with tests that monkeypatch it with a 1-arg lambda."""
+        try:
+            return self._reasoning_kwargs(model, slot)
+        except TypeError:
+            return self._reasoning_kwargs(model)
 
     def search_available(self) -> bool:
         """Whether the engine's search slot can serve a web search right now:
@@ -903,6 +1010,7 @@ class LLMService:
         return_usage: bool = False,
         safety_settings: list[dict[str, str]] | None = None,
         check_refusal: bool = False,
+        reasoning_slot: str | None = None,
     ):
         # NOTE: `max_tokens` should NOT be used for content generation. It cuts off LLM output
         # mid-sentence and causes bugs. Prefer prompt-level output control instead
@@ -920,9 +1028,10 @@ class LLMService:
             kwargs["response_format"] = response_format
         if safety_settings is not None:
             kwargs["safety_settings"] = safety_settings
-        kwargs.update(self._provider_conn_kwargs(model))
-        kwargs.update(self._provider_route_kwargs(model))
-        kwargs.update(self._reasoning_kwargs(model))
+        slot = self._resolve_reasoning_slot(model, inspector_ctx, reasoning_slot)
+        self._merge_request_kwargs(kwargs, self._provider_conn_kwargs(model))
+        self._merge_request_kwargs(kwargs, self._provider_route_kwargs(model))
+        self._merge_request_kwargs(kwargs, self._call_reasoning_kwargs(model, slot))
         extra_parts = []
         if max_tokens is not None:
             extra_parts.append(f"max_tokens: {max_tokens}")
@@ -951,7 +1060,11 @@ class LLMService:
                 inspect_completion_for_refusal(response, "", model=model, provider=self._provider_id)
             message = response.choices[0].message
             content = message.content or ""
-            reasoning = getattr(message, 'reasoning_content', '') or ''
+            reasoning = (
+                getattr(message, 'reasoning_content', '')
+                or getattr(message, 'reasoning', '')
+                or ''
+            )
             content, reasoning = _split_think(content, reasoning)
             if check_refusal:
                 inspect_completion_for_refusal(response, content, model=model, provider=self._provider_id)
@@ -1029,6 +1142,7 @@ class LLMService:
         inspector_ctx: dict | None = None,
         restraint_note: str = EDITORIAL_RESTRAINT_RETRY_NOTE,
         return_diagnostics: bool = False,
+        reasoning_slot: str | None = None,
     ) -> str | tuple[str, list[dict[str, Any]]]:
         """Run a completion on the primary model with Gemini safety_settings and
         one neutral-framing retry on safety/policy refusals (no fallback model)."""
@@ -1068,6 +1182,7 @@ class LLMService:
                     "response_format": response_format,
                     "inspector_ctx": attempt_ctx or None,
                     "check_refusal": True,
+                    "reasoning_slot": reasoning_slot,
                 }
                 if safety_settings is not None:
                     call_kwargs["safety_settings"] = safety_settings
@@ -1496,9 +1611,9 @@ Return a JSON object with:
             if streaming_callback:
                 kwargs["stream"] = True
                 kwargs["stream_options"] = {"include_usage": True}
-                kwargs.update(self._provider_conn_kwargs(model))
-                kwargs.update(self._provider_route_kwargs(model))
-                kwargs.update(self._reasoning_kwargs(model))
+                self._merge_request_kwargs(kwargs, self._provider_conn_kwargs(model))
+                self._merge_request_kwargs(kwargs, self._provider_route_kwargs(model))
+                self._merge_request_kwargs(kwargs, self._call_reasoning_kwargs(model, "storyteller"))
                 extra = f"stream: True | max_tokens: {self._max_output_tokens}" if self._max_output_tokens is not None else "stream: True"
                 _llm_log_req("storyteller_stream", model, messages, extra)
                 response = await acompletion(**kwargs)
@@ -1514,7 +1629,11 @@ Return a JSON object with:
                         continue
                     delta = chunk.choices[0].delta
                     content = getattr(delta, 'content', '')
-                    reasoning = getattr(delta, 'reasoning_content', '') or ''
+                    reasoning = (
+                        getattr(delta, 'reasoning_content', '')
+                        or getattr(delta, 'reasoning', '')
+                        or ''
+                    )
                     if reasoning:
                         full_reasoning += reasoning
                         if reasoning_callback:
@@ -1547,6 +1666,7 @@ Return a JSON object with:
                 top_p=self._top_p,
                 max_tokens=self._max_output_tokens,
                 return_usage=True,
+                reasoning_slot="storyteller",
             )
             result, reasoning = _split_think(result, reasoning)
             if reasoning_callback and reasoning:

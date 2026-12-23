@@ -85,6 +85,170 @@ def test_reasoning_requested_only_for_capable_models():
     assert svc._reasoning_kwargs("gemini/gemini-2.5-flash") == {}
 
 
+def test_per_slot_reasoning_effort_nanogpt_and_extra_body_merge(monkeypatch):
+    """Per-slot thought levels work independently even when all 3 slots share the
+    same NanoGPT model ID (e.g. google/gemini-4-argon), and merge with provider routing."""
+    from types import SimpleNamespace
+    import backend.engine.llm as llm_mod
+    from backend.sdk.llm_bridge import LLMBridge
+
+    svc = LLMService(mode="live")
+    svc.reconfigure("nanogpt", {
+        "api_key": "sk-test",
+        "storyteller_model": "nano-gpt/google/gemini-4-argon",
+        "reader_model": "nano-gpt/google/gemini-4-argon",
+        "module_fast_model": "nano-gpt/google/gemini-4-argon",
+        "nanogpt_storyteller_provider": "google",
+        "storyteller_reasoning_effort": "high",
+        "reader_reasoning_effort": "low",
+        "module_fast_reasoning_effort": "none",
+    })
+
+    captured = []
+
+    async def fake_acompletion(**kwargs):
+        captured.append(kwargs)
+        if kwargs.get("stream"):
+            async def _gen():
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="Story.", reasoning="Thinking..."))],
+                    usage=None,
+                )
+            return _gen()
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content="ok", reasoning="Brief thought"),
+                finish_reason="stop",
+            )],
+            usage=SimpleNamespace(to_dict=lambda: {"prompt_tokens": 5, "completion_tokens": 2}),
+        )
+
+    monkeypatch.setattr(llm_mod, "acompletion", fake_acompletion)
+
+    async def _run():
+        streamed = []
+        thoughts = []
+        async def on_tok(t): streamed.append(t)
+        async def on_think(t): thoughts.append(t)
+
+        # 1. Storyteller streaming call -> "high" merged with upstream provider pin
+        res = await svc.generate_story_from_messages(
+            [{"role": "user", "content": "Look around."}],
+            streaming_callback=on_tok,
+            reasoning_callback=on_think,
+        )
+        assert res["reasoning"] == "Thinking..."
+        assert thoughts == ["Thinking..."]
+
+        # 2. Storyteller non-streaming call -> "high"
+        res_ns = await svc.generate_story_from_messages(
+            [{"role": "user", "content": "Look around."}],
+        )
+        assert res_ns["reasoning"] == "Brief thought"
+
+        # 3. Reader call -> "low"
+        await svc.simple_completion(
+            [{"role": "user", "content": "Extract JSON"}],
+            model=svc.reader_model,
+            inspector_ctx={"call_type": "reader", "step": "reader"},
+        )
+
+        # 4. Module Fast via LLMBridge -> "none" (explicit off), balanced -> "low", smartest -> "high"
+        bridge = LLMBridge()
+        bridge._set_service(svc)
+        await bridge.generate("fast prompt", model_preference="fastest")
+        await bridge.generate("balanced prompt", model_preference="balanced")
+        await bridge.generate("smart prompt", model_preference="smartest")
+
+    asyncio.run(_run())
+
+    assert [c["extra_body"]["reasoning_effort"] for c in captured] == [
+        "high", "high", "low", "none", "low", "high",
+    ]
+    # Provider routing order must not be clobbered by reasoning_effort in extra_body.
+    assert captured[0]["extra_body"]["provider"] == {"order": ["google"]}
+
+
+def test_reasoning_kwargs_openrouter_direct_gemini_and_reset():
+    """OpenRouter uses nested reasoning.effort; direct Gemini clamps xhigh/max to high;
+    resetting a slot back to '' ('Model Default') clears any previous level."""
+    svc = LLMService(mode="mock")
+
+    # OpenRouter nested shape + reset to Model Default
+    svc.reconfigure("openrouter", {
+        "storyteller_model": "openrouter/google/gemini-4-argon",
+        "reader_model": "openrouter/google/gemini-4-argon",
+        "module_fast_model": "openrouter/google/gemini-4-argon",
+        "storyteller_reasoning_effort": "xhigh",
+        "reader_reasoning_effort": "",
+        "module_fast_reasoning_effort": "none",
+    })
+    assert svc._reasoning_kwargs("openrouter/google/gemini-4-argon", "storyteller") == {
+        "extra_body": {"reasoning": {"effort": "xhigh"}}
+    }
+    assert svc._reasoning_kwargs("openrouter/google/gemini-4-argon", "reader") == {}
+    assert svc._reasoning_kwargs("openrouter/google/gemini-4-argon", "module_fast") == {
+        "extra_body": {"reasoning": {"effort": "none"}}
+    }
+
+    # Resetting storyteller back to "" ("Model Default") must clear the old "xhigh".
+    svc.reconfigure("openrouter", {
+        "storyteller_model": "openrouter/google/gemini-4-argon",
+        "storyteller_reasoning_effort": "",
+    })
+    assert svc._reasoning_kwargs("openrouter/google/gemini-4-argon", "storyteller") == {}
+
+    # Direct Gemini clamps xhigh/max -> high, passes none explicitly, and omits ""
+    svc.reconfigure("gemini", {
+        "storyteller_model": "gemini/gemini-2.5-flash",
+        "reader_model": "gemini/gemini-2.5-flash",
+        "module_fast_model": "gemini/gemini-2.5-flash",
+        "storyteller_reasoning_effort": "max",
+        "reader_reasoning_effort": "none",
+        "module_fast_reasoning_effort": "",
+    })
+    assert svc._reasoning_kwargs("gemini/gemini-2.5-flash", "storyteller") == {"reasoning_effort": "high"}
+    assert svc._reasoning_kwargs("gemini/gemini-2.5-flash", "reader") == {"reasoning_effort": "none"}
+    assert svc._reasoning_kwargs("gemini/gemini-2.5-flash", "module_fast") == {}
+
+
+def test_provider_manager_persists_per_slot_reasoning_levels(tmp_path):
+    """ProviderManager saves and reloads all three per-slot thought levels and
+    propagates them to LLMService."""
+    from backend.engine.provider_manager import ProviderManager
+
+    pm = ProviderManager(str(tmp_path / "providers"))
+    svc = LLMService(mode="mock")
+    pm.set_llm_service(svc)
+    pm.set_active("nanogpt")
+
+    pm.save_config("nanogpt", {
+        "storyteller_reasoning_effort": "high",
+        "reader_reasoning_effort": "minimal",
+        "module_fast_reasoning_effort": "none",
+    })
+    saved = pm.get_config("nanogpt")
+    assert saved["storyteller_reasoning_effort"] == "high"
+    assert saved["reader_reasoning_effort"] == "minimal"
+    assert saved["module_fast_reasoning_effort"] == "none"
+
+    assert svc._reasoning_kwargs("nano-gpt/google/gemini-4-argon", "storyteller") == {
+        "extra_body": {"reasoning_effort": "high"}
+    }
+    assert svc._reasoning_kwargs("nano-gpt/google/gemini-4-argon", "reader") == {
+        "extra_body": {"reasoning_effort": "minimal"}
+    }
+    assert svc._reasoning_kwargs("nano-gpt/google/gemini-4-argon", "module_fast") == {
+        "extra_body": {"reasoning_effort": "none"}
+    }
+
+    # Clearing back to Model Default persists and clears on LLMService.
+    pm.save_config("nanogpt", {"storyteller_reasoning_effort": ""})
+    assert pm.get_config("nanogpt")["storyteller_reasoning_effort"] == ""
+    assert svc._reasoning_kwargs("nano-gpt/google/gemini-4-argon", "storyteller") == {}
+
+
+
 def test_inspector_records_reasoning():
     """The LLM inspector stores and exposes the model's reasoning so the UI can
     show it for every call that produced any."""

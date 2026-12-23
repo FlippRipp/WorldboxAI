@@ -90,11 +90,19 @@ class LLMBridge:
         cid = None
         try:
             if self._service is not None:
+                pref = (model_preference or "").strip().lower()
+                if pref == "fastest":
+                    reasoning_slot = "module_fast"
+                elif pref == "smartest":
+                    reasoning_slot = "storyteller"
+                else:
+                    reasoning_slot = "reader"
                 return await self._service.simple_completion(
                     messages=messages,
                     model=model,
                     max_tokens=max_tokens,
                     inspector_ctx={"call_type": "module_fast", "step": "module:generate", "module_source": mod_src, **fallback_ctx},
+                    reasoning_slot=reasoning_slot,
                 )
             if self._inspector:
                 cid = await self._inspector.start_call(call_type="module_fast", model=model, step="module:generate", module_source=mod_src, input_data=messages)
