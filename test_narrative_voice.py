@@ -143,7 +143,8 @@ def test_modify_scenario_respects_perspective_tense_and_second_person_pronouns()
     assert "Alden (the player character)" in desc_msgs[0]["content"]
     assert "you remember your memories" in desc_msgs[0]["content"]
     assert "NEVER to you (the AI)" in desc_msgs[0]["content"]
-    assert "<requested_changes>\nyou remember your memories\n</requested_changes>" in desc_msgs[1]["content"]
+    assert "<requested_changes>\nyou remember your memories\n</requested_changes>" in desc_msgs[0]["content"]
+    assert "you remember your memories" not in desc_msgs[1]["content"]
 
     open_msgs = engine.llm.generate_story_from_messages.call_args.args[0]
     open_sys = "\n\n".join(m["content"] for m in open_msgs if m["role"] == "system")

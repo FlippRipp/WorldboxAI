@@ -20,6 +20,8 @@ def _scenario_revision_engine():
         emit_status=AsyncMock(), emit_reasoning_token=AsyncMock(),
     ))
     engine.llm = SimpleNamespace(
+        reader_model="mock-reader",
+        guarded_completion=AsyncMock(return_value='{"scenario_description": "Revised setting."}'),
         simple_completion=AsyncMock(return_value='{"scenario_description": "Revised setting."}'),
         generate_story_from_messages=AsyncMock(return_value={
             "content": "Revised opening.", "reasoning": "",
@@ -48,14 +50,22 @@ def test_scenario_revision_preserves_original_strict_prompts(revision_mode):
 
     asyncio.run(engine.generate_intro(state))
 
-    description_messages = engine.llm.simple_completion.call_args.args[0]
+    description_call = engine.llm.guarded_completion.call_args
+    assert description_call.kwargs["model"] == "mock-reader"
+    description_messages = description_call.args[0]
     desc_sys = description_messages[0]["content"]
-    assert "You revise role-play scenario descriptions." in desc_sys
+    desc_user = description_messages[1]["content"]
+    assert "fiction-outline and scenario-specification editor" in desc_sys
     assert "keeping the same base premise, setting, and roughly the same length." in desc_sys
     assert "out-of-character creative direction" in desc_sys
     assert "second person, present tense" in desc_sys
     assert '"you"/"your" and "I"/"my" refer to' in desc_sys
     assert 'Output only valid JSON: {"scenario_description": "..."}' in desc_sys
+    assert "<scenario_description>\nOriginal setting.\n</scenario_description>" in desc_sys
+    assert "<requested_changes>\nSet it in winter.\n</requested_changes>" in desc_sys
+    # Final user message stays a short neutral execution trigger (not the raw request).
+    assert "Set it in winter." not in desc_user
+    assert "Original setting." not in desc_user
 
     opening_messages = engine.llm.generate_story_from_messages.call_args.args[0]
     all_sys = _join_messages(opening_messages, role="system")
@@ -64,11 +74,13 @@ def test_scenario_revision_preserves_original_strict_prompts(revision_mode):
     assert "Describe the outcome of the player's action" not in all_sys
     assert "<scenario>\nRevised setting.\n</scenario>" in all_sys
     assert "<original_opening>\nOriginal opening.\n</original_opening>" in all_sys
+    assert "<premise_direction>\nSet it in winter.\n</premise_direction>" in all_sys
     assert "<story_style>" in all_sys
     assert "second person, present tense" in all_sys
     assert "keeping the original's base situation, tone, structure, and approximate length" in all_sys
     assert "NEVER as wording to repeat or echo verbatim" in all_sys
-    assert "Set it in winter." in all_user
+    assert "sheltered girl" not in all_sys
+    assert all_user == "Write the opening scene."
 
 
 def test_flexible_revision_updates_description_before_adapting_opening():
@@ -85,10 +97,11 @@ def test_flexible_revision_updates_description_before_adapting_opening():
 
     result = asyncio.run(engine.generate_intro(state, stream))
 
-    description_call = engine.llm.simple_completion.call_args
+    description_call = engine.llm.guarded_completion.call_args
     description_messages = description_call.args[0]
-    assert scenario["scenario_description"] in description_messages[1]["content"]
-    assert request in description_messages[1]["content"]
+    assert scenario["scenario_description"] in description_messages[0]["content"]
+    assert request in description_messages[0]["content"]
+    assert request not in description_messages[1]["content"]
     assert description_call.kwargs["response_format"] == {"type": "json_object"}
     opening_call = engine.llm.generate_story_from_messages.call_args
     opening_messages = opening_call.args[0]
@@ -97,7 +110,9 @@ def test_flexible_revision_updates_description_before_adapting_opening():
     assert "<scenario>\nRevised setting.\n</scenario>" in all_sys
     assert scenario["scenario_description"] not in all_sys
     assert scenario["starting_prompt"] in all_sys
-    assert request in all_user
+    assert f"<premise_direction>\n{request}\n</premise_direction>" in all_sys
+    assert request not in all_user
+    assert all_user == "Write the opening scene."
     assert opening_call.args[1] is stream
     for instructions in (description_messages[0]["content"].lower(), all_sys.lower()):
         assert "priority" in instructions
@@ -130,6 +145,7 @@ def test_revision_mode_without_request_keeps_literal_opening(revision_mode):
 
     assert result == {"content": "Original opening.", "reasoning": ""}
     stream.assert_awaited_once_with("Original opening.")
+    engine.llm.guarded_completion.assert_not_awaited()
     engine.llm.simple_completion.assert_not_awaited()
     engine.llm.generate_story_from_messages.assert_not_awaited()
 
@@ -145,10 +161,12 @@ def test_flexible_revision_with_empty_description_still_adapts_opening():
 
     result = asyncio.run(engine.generate_intro(state))
 
+    engine.llm.guarded_completion.assert_not_awaited()
     engine.llm.simple_completion.assert_not_awaited()
     engine.llm.generate_story_from_messages.assert_awaited_once()
     messages = engine.llm.generate_story_from_messages.call_args.args[0]
-    assert "Set it in winter." in _join_messages(messages, role="user")
+    assert "<premise_direction>\nSet it in winter.\n</premise_direction>" in _join_messages(messages, role="system")
+    assert _join_messages(messages, role="user") == "Write the opening scene."
     assert result["content"] == "Revised opening."
     assert state["scenario_data"]["scenario_description"] == ""
 
@@ -243,7 +261,8 @@ def test_scenario_rewrite_uses_active_prompt_pipeline_and_preset_blocks():
     assert "Observant and guarded" in all_text
     assert "Show, never tell, character psychology." in all_text
     assert "slow-burn mystery" in all_text
-    assert "the goddess is a sheltered girl" in _join_messages(messages, role="user")
+    assert "<premise_direction>\nthe goddess is a sheltered girl\n</premise_direction>" in _join_messages(messages, role="system")
+    assert _join_messages(messages, role="user") == "Write the opening scene."
     # Depth-0 preset block and story_style land after the user message.
     user_idx = next(i for i, m in enumerate(messages) if m["role"] == "user")
     trailing = _join_messages(messages[user_idx + 1:])
@@ -326,8 +345,9 @@ def test_default_intro_without_starting_prompt_uses_active_prompt_pipeline():
     assert "<scenario>\nA vanished courier leaves one brass key.\n</scenario>" in all_sys
     assert "conspiracy" in all_sys
     assert "Describe the outcome of the player's action." not in all_sys
-    assert "Begin in a quiet dockside tavern." in all_user
-    assert "without echoing its wording verbatim" in all_user
+    assert "<starting_preference>\nBegin in a quiet dockside tavern.\n</starting_preference>" in all_sys
+    assert "without echoing its wording verbatim" in all_sys
+    assert all_user == "Begin the story."
 
 
 def test_opening_pipeline_respects_strict_post_processing_and_lorebook_without_engine_context():
@@ -378,14 +398,17 @@ def test_opening_pipeline_respects_strict_post_processing_and_lorebook_without_e
     asyncio.run(engine.generate_intro(state))
 
     messages = engine.llm.generate_story_from_messages.call_args.args[0]
-    # Strict post-processing consolidates system blocks and ends with a user turn.
+    # Strict post-processing consolidates system blocks and ends with a user turn;
+    # the raw modification request stays in system, keeping the final user turn clean.
     assert [m["role"] for m in messages] == ["system", "user"]
     assert "Custom preset prose rules." in messages[0]["content"]
     assert "Moonlight weakens iron wards." in messages[0]["content"]
+    assert "<premise_direction>\nthe goddess is a sheltered girl\n</premise_direction>" in messages[0]["content"]
     assert "Assistant prefill text." not in _join_messages(messages)
     assert "Keep shrine terminology archaic." in messages[1]["content"]
     assert "<story_style>" in messages[1]["content"]
-    assert "the goddess is a sheltered girl" in messages[1]["content"]
+    assert "Write the opening scene." in messages[1]["content"]
+    assert "the goddess is a sheltered girl" not in messages[1]["content"]
     assert "<!--" in messages[0]["content"]
     assert "Do NOT shoehorn off-screen characters" in messages[0]["content"]
 

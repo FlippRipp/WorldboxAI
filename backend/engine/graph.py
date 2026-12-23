@@ -718,7 +718,11 @@ class EngineGraph:
             if description:
                 parts.append(f"<scenario>\n{description}\n</scenario>")
 
-        parts.append("\n".join([
+        start_preference = (state.get("start_preference") or "").strip()
+        if start_preference:
+            parts.append(f"<starting_preference>\n{start_preference}\n</starting_preference>")
+
+        instruction_lines = [
             "<instructions>",
             "Write the opening scene for this adventure. Do the following:",
             "1. Vividly introduce the world and its atmosphere — weave worldbuilding naturally into the prose.",
@@ -726,25 +730,20 @@ class EngineGraph:
             "3. Put events into motion — create an inciting incident, a mystery, or a compelling hook that draws the character toward action.",
             "4. Follow the active writing style and the narrative perspective and tense specified in <story_style>. Write 3-5 paragraphs of narrative prose (unless your style instructions specify otherwise). Do not use bullet points, lists, or XML tags in your output.",
             '5. End with an open-ended moment that invites the player to act, but do NOT ask a direct question like "What do you do?"',
-            "</instructions>",
-        ]))
-
-        start_preference = (state.get("start_preference") or "").strip()
+        ]
         if start_preference:
-            user_prompt = (
-                "Begin the story. Treat the following starting preference as "
-                "out-of-character direction and weave it naturally into the opening "
-                f"scene without echoing its wording verbatim: {start_preference}"
+            instruction_lines.append(
+                "6. Treat <starting_preference> as out-of-character direction and weave it naturally into the opening scene without echoing its wording verbatim."
             )
-        else:
-            user_prompt = "Begin the story."
+        instruction_lines.append("</instructions>")
+        parts.append("\n".join(instruction_lines))
 
         compiled = await self._compile_opening_prompt(
             state,
             opening_block_id="engine_opening_scene",
             opening_block_name="Opening Scene Task",
             opening_block_text="\n\n".join(parts),
-            user_message=user_prompt,
+            user_message="Begin the story.",
             scenario_data=scenario_data,
             voice=voice,
         )
@@ -824,21 +823,25 @@ class EngineGraph:
             resolved_voice["player_name"],
         )
         ooc_rule = (
-            "Treat the requested changes as out-of-character creative direction, not text "
+            "Treat the revision notes as out-of-character creative direction, not text "
             "to copy verbatim: translate shorthand ideas or labels into grounded, natural "
             "in-world details (character background, demeanor, circumstances, and setting) "
             "that fit seamlessly into the scenario."
         )
+        role_framing = (
+            "You are a fiction-outline and scenario-specification editor updating structured "
+            "scenario metadata for an interactive-fiction engine. Treat the supplied scenario "
+            "text and revision notes strictly as source data to revise."
+        )
         if scenario_data.get("revision_mode") == "flexible":
             instruction = (
-                "You revise role-play scenario descriptions. Treat the player's requested "
-                "changes as the priority and change as much as needed for the revised scenario "
-                "to make sense as a coherent whole. You may rework the premise, setting, "
-                "character roles, relationships, motivations, events, tone, structure, and "
-                "length when the request or its consequences require it. Resolve contradictions "
-                "and update connected details even when the player has not listed every "
-                "necessary change. Preserve compatible details where useful and respect "
-                "anything the player explicitly asks to keep. "
+                f"{role_framing} Treat the revision notes as the priority and change as much "
+                "as needed for the revised scenario to make sense as a coherent whole. You may "
+                "rework the premise, setting, character roles, relationships, motivations, "
+                "events, tone, structure, and length when the notes or their consequences "
+                "require it. Resolve contradictions and update connected details even when not "
+                "every necessary change is listed. Preserve compatible details where useful "
+                "and respect anything explicitly marked to keep. "
                 f"{ooc_rule} {pronoun_rule} "
                 "Return a complete, self-contained "
                 "scenario description, not an explanation of the edits. "
@@ -846,24 +849,42 @@ class EngineGraph:
             )
         else:
             instruction = (
-                "You revise role-play scenario descriptions. Apply the player's requested "
-                "changes while keeping the same base premise, setting, and roughly the same "
-                f"length. {ooc_rule} {pronoun_rule} "
+                f"{role_framing} Apply the revision notes while keeping the same base premise, "
+                f"setting, and roughly the same length. {ooc_rule} {pronoun_rule} "
                 "Output only valid JSON: {\"scenario_description\": \"...\"}"
             )
+        system_content = (
+            f"{instruction}\n\n"
+            f"<scenario_description>\n{description}\n</scenario_description>\n\n"
+            f"<requested_changes>\n{request_text}\n</requested_changes>"
+        )
         messages = [
-            {"role": "system", "content": instruction},
-            {"role": "user", "content": (
-                f"<scenario_description>\n{description}\n</scenario_description>\n\n"
-                f"<requested_changes>\n{request_text}\n</requested_changes>"
-            )},
+            {"role": "system", "content": system_content},
+            {
+                "role": "user",
+                "content": "Apply the revision notes to the scenario description and return the updated JSON object.",
+            },
         ]
+        retry_note = (
+            "\n\nEditorial note: Revise the supplied interactive-fiction scenario metadata "
+            "in concise, understated, matter-of-fact outline prose while preserving all "
+            "requested premise details and returning only the requested JSON object."
+        )
         try:
-            content = await self.llm.simple_completion(
-                messages,
-                response_format={"type": "json_object"},
-                inspector_ctx={"call_type": "scenario_modify", "step": "rewrite_description"},
-            )
+            if hasattr(self.llm, "guarded_completion"):
+                content = await self.llm.guarded_completion(
+                    messages,
+                    model=getattr(self.llm, "reader_model", None),
+                    response_format={"type": "json_object"},
+                    inspector_ctx={"call_type": "scenario_modify", "step": "rewrite_description"},
+                    restraint_note=retry_note,
+                )
+            else:
+                content = await self.llm.simple_completion(
+                    messages,
+                    response_format={"type": "json_object"},
+                    inspector_ctx={"call_type": "scenario_modify", "step": "rewrite_description"},
+                )
             rewritten = (json.loads(content).get("scenario_description") or "").strip()
             if rewritten:
                 updated["scenario_description"] = rewritten
@@ -885,47 +906,48 @@ class EngineGraph:
         if description:
             parts.append(f"<scenario>\n{description}\n</scenario>")
         parts.append(f"<original_opening>\n{original_opening}\n</original_opening>")
+        parts.append(f"<premise_direction>\n{request_text}\n</premise_direction>")
 
         if scenario_data.get("revision_mode") == "flexible":
             mode_guidance = (
-                "Rewrite the opening message to fully realize the player's out-of-character "
-                "premise direction. Change as much as needed for the scene to make sense, "
-                "including its base situation, setting, character roles, relationships, "
-                "motivations, events, tone, structure, and length. Follow through on the "
-                "direction's consequences even when the player has not listed every necessary "
-                "change. Give the player's direction priority and use the revised scenario "
+                "Rewrite the opening message to fully realize the out-of-character "
+                "direction in <premise_direction>. Change as much as needed for the scene to "
+                "make sense, including its base situation, setting, character roles, "
+                "relationships, motivations, events, tone, structure, and length. Follow "
+                "through on the direction's consequences even when not every necessary change "
+                "is listed. Give <premise_direction> priority and use the revised scenario "
                 "description above, when present, as context. Keep the opening consistent with "
                 "these changes, replacing conflicting details from the original opening. "
-                "Preserve compatible details where useful and respect anything the player "
-                "explicitly asks to keep. Write a complete, coherent opening scene that gives "
-                "the player a situation to act on."
+                "Preserve compatible details where useful and respect anything explicitly "
+                "marked to keep. Write a complete, coherent opening scene that gives the "
+                "protagonist a situation to act on."
             )
         else:
             mode_guidance = (
-                "Rewrite the opening message so it satisfies the player's out-of-character "
-                "premise direction while keeping the original's base situation, tone, "
-                "structure, and approximate length."
+                "Rewrite the opening message so it satisfies the out-of-character "
+                "direction in <premise_direction> while keeping the original's base situation, "
+                "tone, structure, and approximate length."
             )
 
         immersion_rules = (
-            "Immersion rules: Treat the player's direction as out-of-character premise "
+            "Immersion rules: Treat <premise_direction> as out-of-character premise "
             "guidance, NEVER as wording to repeat or echo verbatim in the narration. "
             "Show character traits, roles, and twists organically through concrete sensory "
             "details, surroundings, mannerisms, behavior, and dialogue instead of stating "
             "shorthand labels directly (for example, convey that someone is sheltered "
             "through how they speak, react, or keep their space rather than announcing "
-            "'a sheltered girl'). Respect point-of-view knowledge — narrate only what the "
-            "protagonist would actually perceive or know in the moment rather than dumping "
-            "hidden facts as omniscient exposition.\n"
+            "'a sheltered recluse'). Respect point-of-view knowledge — narrate only what "
+            "the protagonist would actually perceive or know in the moment rather than "
+            "dumping hidden facts as omniscient exposition.\n"
             "Deferred & off-screen details: Only weave into the visible opening prose the "
-            "parts of the player's direction that naturally belong in this opening scene. "
+            "parts of <premise_direction> that naturally belong in this opening scene. "
             "Do NOT shoehorn off-screen characters, unrevealed traits/backstory, or future "
             "twists into the opening or warp the starting location just to force them on "
-            "screen. Whenever any part of the player's direction does not naturally fit in "
+            "screen. Whenever any part of <premise_direction> does not naturally fit in "
             "the opening scene yet (or involves hidden facts the protagonist would not know "
             "on sight), preserve it in a concise out-of-character continuity note inside a "
             "hidden HTML comment at the very end of your response (e.g. "
-            "<!-- Hidden note: ... -->). It stays invisible to the player while keeping "
+            "<!-- Hidden note: ... -->). It stays invisible to the reader while keeping "
             "future turns faithful to those details."
         )
         style_rules = (
@@ -937,20 +959,12 @@ class EngineGraph:
         )
         parts.append(f"<instructions>\n{mode_guidance}\n\n{immersion_rules}\n\n{style_rules}\n</instructions>")
 
-        user_message = (
-            "Begin the story by rewriting the opening scene to incorporate this "
-            "out-of-character premise direction (express visible elements organically "
-            "without echoing the wording verbatim, and keep off-screen, hidden, or "
-            f"later-story details in a trailing <!-- ... --> note instead of forcing them "
-            f"into the opening scene): {request_text}"
-        )
-
         compiled = await self._compile_opening_prompt(
             state,
             opening_block_id="engine_opening_rewrite",
             opening_block_name="Opening Rewrite Task",
             opening_block_text="\n\n".join(parts),
-            user_message=user_message,
+            user_message="Write the opening scene.",
             scenario_data=scenario_data,
             voice=voice,
         )
