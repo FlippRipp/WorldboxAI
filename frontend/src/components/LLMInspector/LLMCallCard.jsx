@@ -52,6 +52,15 @@ export default function LLMCallCard({ call, expanded, onToggle }) {
   const isCancelled = call.status === 'cancelled';
   const hasError = !!call.error;
 
+  const hasCacheStats = call.cache_read_tokens != null && call.tokens_in > 0;
+  const cacheRead = hasCacheStats ? Math.min(Math.max(0, call.cache_read_tokens), call.tokens_in) : 0;
+  const cacheMiss = hasCacheStats
+    ? (call.cache_miss_tokens != null ? call.cache_miss_tokens : Math.max(0, call.tokens_in - cacheRead))
+    : 0;
+  const cacheWrite = hasCacheStats ? Math.max(0, call.cache_write_tokens || 0) : 0;
+  const cacheHitRate = hasCacheStats ? cacheRead / call.tokens_in : null;
+  const cacheMissRate = hasCacheStats ? cacheMiss / call.tokens_in : null;
+
   return (
     <div className={`border ${hasError ? 'border-red-700/80 bg-red-950/20' : colors.border} ${colors.bg} rounded-lg overflow-hidden ${isRunning ? 'ring-1 ring-amber-500/40' : ''}`}>
       {/* Collapsed row */}
@@ -82,6 +91,20 @@ export default function LLMCallCard({ call, expanded, onToggle }) {
           <>
             <span className="text-[10px] text-gray-500 w-10 text-right">{formatDuration(call.duration_ms)}</span>
             <span className="text-[10px] text-gray-600 w-16 text-right">{formatTokens(call.tokens_in, call.tokens_out)}</span>
+            {hasCacheStats && (
+              <span
+                className={`text-[10px] font-mono px-1 py-0.5 rounded border shrink-0 ${
+                  cacheRead === 0
+                    ? 'bg-rose-950/60 border-rose-800/60 text-rose-300'
+                    : cacheHitRate >= 0.6
+                      ? 'bg-cyan-950/60 border-cyan-800/60 text-cyan-300'
+                      : 'bg-amber-950/60 border-amber-800/60 text-amber-300'
+                }`}
+                title={`Prompt cache: ${cacheRead.toLocaleString()} hit (${(cacheHitRate * 100).toFixed(1)}%) · ${cacheMiss.toLocaleString()} miss (${(cacheMissRate * 100).toFixed(1)}%)${cacheWrite > 0 ? ` · ${cacheWrite.toLocaleString()} write` : ''}`}
+              >
+                {cacheRead === 0 ? 'MISS' : `C:${Math.round(cacheHitRate * 100)}%`}
+              </span>
+            )}
             {call.estimated_cost_usd > 0 && (
               <span className="text-[10px] font-mono text-emerald-400/90 w-16 text-right">
                 {formatCallCost(call.estimated_cost_usd)}
@@ -106,6 +129,12 @@ export default function LLMCallCard({ call, expanded, onToggle }) {
             {call.decision_outcome && <span>Decision: {call.decision_outcome}</span>}
             {call.fallback_reason && <span>Fallback: {call.fallback_reason}</span>}
             {call.decision_parent_id && <span>Decision source: {call.decision_parent_id}</span>}
+            {hasCacheStats && (
+              <span className={`font-mono ${cacheRead === 0 ? 'text-rose-300' : cacheHitRate >= 0.6 ? 'text-cyan-300' : 'text-amber-300'}`}>
+                Cache: {cacheRead.toLocaleString()} hit ({(cacheHitRate * 100).toFixed(1)}%) · {cacheMiss.toLocaleString()} miss ({(cacheMissRate * 100).toFixed(1)}%)
+                {cacheWrite > 0 ? ` · ${cacheWrite.toLocaleString()} write` : ''}
+              </span>
+            )}
             {call.estimated_cost_usd != null && (
               <span className="text-emerald-400/90 font-mono">
                 Cost: ${call.estimated_cost_usd.toFixed(6)}

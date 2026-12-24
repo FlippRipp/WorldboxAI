@@ -27,6 +27,11 @@ export default function LLMInspectorPanel() {
   const uniqueCalls = [];
   const seen = new Set();
   let sessionCostUsd = 0;
+  let sessionCacheTrackedIn = 0;
+  let sessionCacheRead = 0;
+  let sessionCacheWrite = 0;
+  let sessionCacheTrackedCalls = 0;
+  let sessionCacheMissCalls = 0;
   for (const c of calls) {
     if (!seen.has(c.id)) {
       seen.add(c.id);
@@ -34,8 +39,18 @@ export default function LLMInspectorPanel() {
       if (typeof c.estimated_cost_usd === 'number' && c.estimated_cost_usd > 0) {
         sessionCostUsd += c.estimated_cost_usd;
       }
+      if (c.cache_read_tokens != null && c.tokens_in > 0) {
+        const cr = Math.min(Math.max(0, c.cache_read_tokens), c.tokens_in);
+        sessionCacheTrackedIn += c.tokens_in;
+        sessionCacheRead += cr;
+        sessionCacheWrite += Math.max(0, c.cache_write_tokens || 0);
+        sessionCacheTrackedCalls += 1;
+        if (cr === 0) sessionCacheMissCalls += 1;
+      }
     }
   }
+  const sessionCacheHitRate = sessionCacheTrackedIn > 0 ? sessionCacheRead / sessionCacheTrackedIn : null;
+  const sessionCacheMiss = Math.max(0, sessionCacheTrackedIn - sessionCacheRead);
 
   const panel = (
     <div className="fixed inset-0 z-[9998]">
@@ -55,6 +70,20 @@ export default function LLMInspectorPanel() {
             {sessionCostUsd > 0 && (
               <span className="text-xs font-mono text-emerald-400 bg-emerald-950/50 border border-emerald-800/50 px-1.5 py-0.5 rounded">
                 ${sessionCostUsd >= 0.01 ? sessionCostUsd.toFixed(4) : sessionCostUsd.toFixed(6)}
+              </span>
+            )}
+            {sessionCacheHitRate != null && (
+              <span
+                className={`text-xs font-mono px-1.5 py-0.5 rounded border ${
+                  sessionCacheHitRate >= 0.6
+                    ? 'text-cyan-300 bg-cyan-950/50 border-cyan-800/50'
+                    : sessionCacheHitRate >= 0.25
+                      ? 'text-amber-300 bg-amber-950/50 border-amber-800/50'
+                      : 'text-rose-300 bg-rose-950/50 border-rose-800/50'
+                }`}
+                title={`Prompt cache across ${sessionCacheTrackedCalls} calls: ${sessionCacheRead.toLocaleString()} hit / ${sessionCacheMiss.toLocaleString()} miss${sessionCacheWrite > 0 ? ` (${sessionCacheWrite.toLocaleString()} write)` : ''} · ${sessionCacheMissCalls} full-miss calls`}
+              >
+                Cache {Math.round(sessionCacheHitRate * 100)}%
               </span>
             )}
           </h2>

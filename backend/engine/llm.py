@@ -18,6 +18,8 @@ from backend.engine.usage_tracker import (
     NANOGPT_SEARCH_FEE_USD,
     OPENROUTER_SEARCH_FEE_USD,
     _finite_nonneg,
+    extract_cache_tokens,
+    extract_usage_tokens,
 )
 
 try:
@@ -97,7 +99,18 @@ def _llm_log_res(tag, content, usage=None, finish=None, dim=None):
         return
     parts = []
     if usage:
-        parts.append(f"  tokens: {usage.get('total_tokens', '?')} (in={usage.get('prompt_tokens', '?')} out={usage.get('completion_tokens', '?')}) | finish: {finish or '?'}")
+        cache_read, cache_write = extract_cache_tokens(usage)
+        cache_str = ""
+        if cache_read is not None:
+            cache_str = f" cache_hit={cache_read}"
+            if cache_write:
+                cache_str += f" cache_write={cache_write}"
+        parts.append(
+            f"  tokens: {usage.get('total_tokens', '?')} "
+            f"(in={usage.get('prompt_tokens', usage.get('input_tokens', '?'))} "
+            f"out={usage.get('completion_tokens', usage.get('output_tokens', '?'))}{cache_str}) "
+            f"| finish: {finish or '?'}"
+        )
     if dim:
         parts.append(f"  dimension: {dim}")
     if content:
@@ -453,26 +466,32 @@ class LLMService:
         extra_included_in_reported: bool = False,
     ) -> dict:
         u = usage or {}
-        tokens_in = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
-        tokens_out = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
-        if call_type == "embedding" and tokens_in == 0:
-            tokens_in = int(u.get("total_tokens") or 0)
+        tokens_in, tokens_out, cache_read_tokens, cache_write_tokens = extract_usage_tokens(
+            u, call_type=call_type, model=model
+        )
         cost_usd, cost_source = self.cost_calculator.resolve_cost(
             model=model,
             provider=self._provider_id,
             call_type=call_type,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
             usage=u,
             response=response,
             extra_cost_usd=extra_cost_usd,
             extra_included_in_reported=extra_included_in_reported,
         )
-        return {
+        meta: dict[str, Any] = {
             "provider": self._provider_id,
             "estimated_cost_usd": cost_usd,
             "cost_source": cost_source,
         }
+        if cache_read_tokens is not None:
+            meta["cache_read_tokens"] = cache_read_tokens
+        if cache_write_tokens is not None:
+            meta["cache_write_tokens"] = cache_write_tokens
+        return meta
 
     def reconfigure(self, provider_id: str, config: dict):
         print(f"[LLMService] reconfigure called: provider='{provider_id}'")
@@ -842,13 +861,15 @@ class LLMService:
             _llm_log_res("web_search", content, usage,
                          response.choices[0].finish_reason)
             if self.inspector and cid:
+                call_type = ctx.get("call_type", "search")
+                tokens_in, tokens_out, _, _ = extract_usage_tokens(usage, call_type=call_type, model=model)
                 await self.inspector.end_call(
                     cid, messages, content,
-                    usage.get("prompt_tokens", 0),
-                    usage.get("completion_tokens", 0),
+                    tokens_in,
+                    tokens_out,
                     metadata=self._cost_metadata(
                         model=model,
-                        call_type=ctx.get("call_type", "search"),
+                        call_type=call_type,
                         usage=usage,
                         response=response,
                         extra_cost_usd=OPENROUTER_SEARCH_FEE_USD,
@@ -992,13 +1013,15 @@ class LLMService:
             _llm_log_res("web_search", content, usage,
                          response.choices[0].finish_reason)
             if self.inspector and cid:
+                call_type = ctx.get("call_type", "search")
+                tokens_in, tokens_out, _, _ = extract_usage_tokens(usage, call_type=call_type, model=model)
                 await self.inspector.end_call(
                     cid, messages, content,
-                    usage.get("prompt_tokens", 0),
-                    usage.get("completion_tokens", 0),
+                    tokens_in,
+                    tokens_out,
                     metadata=self._cost_metadata(
                         model=model,
-                        call_type=ctx.get("call_type", "search"),
+                        call_type=call_type,
                         usage=usage,
                         response=response,
                         extra_cost_usd=search_fee,
@@ -1091,14 +1114,16 @@ class LLMService:
             _llm_log_res("simple_completion", content, usage, response.choices[0].finish_reason)
 
             if self.inspector and cid:
+                call_type = ctx.get("call_type", "reader")
+                tokens_in, tokens_out, _, _ = extract_usage_tokens(usage, call_type=call_type, model=model)
                 await self.inspector.end_call(
                     cid, messages, content,
-                    usage.get("prompt_tokens", 0),
-                    usage.get("completion_tokens", 0),
+                    tokens_in,
+                    tokens_out,
                     reasoning=reasoning,
                     metadata=self._cost_metadata(
                         model=model,
-                        call_type=ctx.get("call_type", "reader"),
+                        call_type=call_type,
                         usage=usage,
                         response=response,
                     ),
@@ -1643,7 +1668,12 @@ Return a JSON object with:
                     # Some providers attach token usage to the final chunk.
                     chunk_usage = getattr(chunk, 'usage', None)
                     if chunk_usage:
-                        usage = self._extract_usage(chunk)
+                        chunk_dict = self._extract_usage(chunk)
+                        if chunk_dict:
+                            usage = {
+                                **usage,
+                                **{k: v for k, v in chunk_dict.items() if v is not None},
+                            }
                     if not chunk.choices:
                         continue
                     delta = chunk.choices[0].delta
@@ -1663,14 +1693,16 @@ Return a JSON object with:
                 full_text, full_reasoning = _split_think(full_text, full_reasoning)
                 _llm_log_res("storyteller_stream", full_text, usage or None)
                 if self.inspector and cid:
+                    call_type = ctx.get("call_type", "storyteller")
+                    tokens_in, tokens_out, _, _ = extract_usage_tokens(usage, call_type=call_type, model=model)
                     await self.inspector.end_call(
                         cid, messages, full_text,
-                        usage.get("prompt_tokens", 0),
-                        usage.get("completion_tokens", 0),
+                        tokens_in,
+                        tokens_out,
                         reasoning=full_reasoning,
                         metadata=self._cost_metadata(
                             model=model,
-                            call_type=ctx.get("call_type", "storyteller"),
+                            call_type=call_type,
                             usage=usage,
                         ),
                     )
@@ -1691,14 +1723,16 @@ Return a JSON object with:
             if reasoning_callback and reasoning:
                 await reasoning_callback(reasoning)
             if self.inspector and cid:
+                call_type = ctx.get("call_type", "storyteller")
+                tokens_in, tokens_out, _, _ = extract_usage_tokens(usage, call_type=call_type, model=model)
                 await self.inspector.end_call(
                     cid, messages, result,
-                    usage.get("prompt_tokens", 0),
-                    usage.get("completion_tokens", 0),
+                    tokens_in,
+                    tokens_out,
                     reasoning=reasoning,
                     metadata=self._cost_metadata(
                         model=model,
-                        call_type=ctx.get("call_type", "storyteller"),
+                        call_type=call_type,
                         usage=usage,
                     ),
                 )

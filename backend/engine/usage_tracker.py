@@ -64,6 +64,8 @@ _WORLDGEN_STEP_PREFIXES = (
 
 _ROUTER_PREFIXES = ("openrouter/", "nano-gpt/", "nanogpt/")
 
+NON_CACHEABLE_CALL_TYPES = frozenset({"embedding", "decision", "image_gen"})
+
 
 def _finite_nonneg(value: Any) -> float | None:
     if isinstance(value, bool):
@@ -79,6 +81,163 @@ def _finite_nonneg(value: Any) -> float | None:
     if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
         return float(value)
     return None
+
+
+def _nonneg_int(value: Any) -> int | None:
+    val = _finite_nonneg(value)
+    return int(val) if val is not None else None
+
+
+def _as_mapping(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, dict):
+        return obj
+    if obj is None:
+        return {}
+    if hasattr(obj, "to_dict"):
+        try:
+            d = obj.to_dict()
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    if hasattr(obj, "model_dump"):
+        try:
+            d = obj.model_dump()
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    if hasattr(obj, "__dict__"):
+        return {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+    return {}
+
+
+def extract_cache_tokens(
+    usage: dict | None,
+    *,
+    call_type: str = "",
+    model: str = "",
+    tokens_in: int | None = None,
+) -> tuple[int | None, int | None]:
+    """Extract ``(cache_read_tokens, cache_write_tokens)`` from a provider usage dict.
+
+    Returns ``(None, None)`` for non-cacheable call types (embeddings, Jev
+    decisions, image generation), mock calls, or calls without prompt tokens.
+    For live LLM completion calls with ``tokens_in > 0`` where the provider
+    omits cache fields on a miss, resolves to ``(0, 0)``.
+    """
+    ct = str(call_type or "").strip().lower()
+    m = str(model or "").strip().lower()
+    if ct in NON_CACHEABLE_CALL_TYPES or m == "mock":
+        return None, None
+
+    u = _as_mapping(usage)
+    if not u and not (tokens_in and tokens_in > 0):
+        return None, None
+
+    details = (
+        _as_mapping(u.get("prompt_tokens_details"))
+        or _as_mapping(u.get("input_tokens_details"))
+    )
+
+    cache_read = None
+    for candidate in (
+        details.get("cached_tokens"),
+        details.get("cache_read_tokens"),
+        details.get("cache_read_input_tokens"),
+        u.get("cache_read_input_tokens"),
+        u.get("prompt_cache_hit_tokens"),
+        u.get("cached_content_token_count"),
+        u.get("cached_tokens"),
+        u.get("cache_read_tokens"),
+    ):
+        val = _nonneg_int(candidate)
+        if val is not None:
+            cache_read = val
+            break
+
+    cache_write = None
+    for candidate in (
+        u.get("cache_creation_input_tokens"),
+        details.get("cache_write_tokens"),
+        details.get("cache_creation_tokens"),
+        details.get("cache_creation_input_tokens"),
+        u.get("cache_write_tokens"),
+    ):
+        val = _nonneg_int(candidate)
+        if val is not None:
+            cache_write = val
+            break
+
+    eff_in = _nonneg_int(tokens_in)
+    if eff_in is None:
+        eff_in = _nonneg_int(u.get("prompt_tokens"))
+        if eff_in is None:
+            raw_in = _nonneg_int(u.get("input_tokens"))
+            if raw_in is not None:
+                has_anthropic_cache_keys = (
+                    u.get("cache_read_input_tokens") is not None
+                    or u.get("cache_creation_input_tokens") is not None
+                )
+                eff_in = (
+                    raw_in + (cache_read or 0) + (cache_write or 0)
+                    if has_anthropic_cache_keys
+                    else raw_in
+                )
+
+    if cache_read is None and cache_write is None:
+        if not eff_in or eff_in <= 0:
+            return None, None
+        return 0, 0
+
+    return int(cache_read or 0), int(cache_write or 0)
+
+
+def extract_usage_tokens(
+    usage: dict | None,
+    *,
+    call_type: str = "",
+    model: str = "",
+) -> tuple[int, int, int | None, int | None]:
+    """Return ``(tokens_in, tokens_out, cache_read_tokens, cache_write_tokens)``."""
+    u = _as_mapping(usage)
+    ct = str(call_type or "").strip().lower()
+    cache_read, cache_write = extract_cache_tokens(u, call_type=ct, model=model)
+
+    prompt_tokens = _nonneg_int(u.get("prompt_tokens"))
+    if prompt_tokens is not None:
+        tokens_in = prompt_tokens
+    else:
+        raw_in = _nonneg_int(u.get("input_tokens"))
+        if raw_in is not None:
+            has_anthropic_cache_keys = (
+                u.get("cache_read_input_tokens") is not None
+                or u.get("cache_creation_input_tokens") is not None
+            )
+            tokens_in = (
+                raw_in + (cache_read or 0) + (cache_write or 0)
+                if has_anthropic_cache_keys
+                else raw_in
+            )
+        else:
+            tokens_in = 0
+
+    if ct == "embedding" and tokens_in == 0:
+        tokens_in = _nonneg_int(u.get("total_tokens")) or 0
+
+    tokens_out = (
+        _nonneg_int(u.get("completion_tokens"))
+        or _nonneg_int(u.get("output_tokens"))
+        or 0
+    )
+
+    # Re-evaluate cache tokens with resolved tokens_in so full misses resolve to (0, 0).
+    if cache_read is None and cache_write is None and tokens_in > 0:
+        cache_read, cache_write = extract_cache_tokens(
+            u, call_type=ct, model=model, tokens_in=tokens_in
+        )
+
+    return tokens_in, tokens_out, cache_read, cache_write
 
 
 def normalize_module_source(module_source: str | None, call_type: str = "", step: str = "") -> str:
@@ -129,7 +288,8 @@ class CostCalculator:
     def __init__(self, cache_path: str | Path | None = None):
         self._cache_path = Path(cache_path) if cache_path else None
         self._lock = threading.Lock()
-        # model key -> {"input": float_per_token, "output": float_per_token, "request": float_per_call}
+        # model key -> {"input": float_per_token, "output": float_per_token, "request": float_per_call,
+        #               optional "cache_read": float_per_token, optional "cache_write": float_per_token}
         self._router_rates: dict[str, dict[str, float]] = {}
         self._load_cache()
 
@@ -146,7 +306,14 @@ class CostCalculator:
                             out = _finite_nonneg(v.get("output"))
                             req = _finite_nonneg(v.get("request")) or 0.0
                             if inp is not None and out is not None:
-                                self._router_rates[k] = {"input": inp, "output": out, "request": req}
+                                entry = {"input": inp, "output": out, "request": req}
+                                cr_rate = _finite_nonneg(v.get("cache_read"))
+                                cw_rate = _finite_nonneg(v.get("cache_write"))
+                                if cr_rate is not None:
+                                    entry["cache_read"] = cr_rate
+                                if cw_rate is not None:
+                                    entry["cache_write"] = cw_rate
+                                self._router_rates[k] = entry
         except (OSError, ValueError):
             pass
 
@@ -188,6 +355,12 @@ class CostCalculator:
                     "output": out or 0.0,
                     "request": _finite_nonneg(pricing.get("request")) or 0.0,
                 }
+                cr_rate = _finite_nonneg(pricing.get("input_cache_read"))
+                cw_rate = _finite_nonneg(pricing.get("input_cache_write"))
+                if cr_rate is not None:
+                    rate["cache_read"] = cr_rate
+                if cw_rate is not None:
+                    rate["cache_write"] = cw_rate
                 self._router_rates[f"openrouter/{mid}"] = rate
                 updated = True
         if updated:
@@ -219,6 +392,20 @@ class CostCalculator:
                     "output": (out or 0.0) * scale,
                     "request": _finite_nonneg(pricing.get("request")) or 0.0,
                 }
+                cr_raw = _finite_nonneg(
+                    pricing.get("input_cache_read")
+                    if "input_cache_read" in pricing
+                    else pricing.get("cache_read")
+                )
+                cw_raw = _finite_nonneg(
+                    pricing.get("input_cache_write")
+                    if "input_cache_write" in pricing
+                    else pricing.get("cache_write")
+                )
+                if cr_raw is not None:
+                    rate["cache_read"] = cr_raw * scale
+                if cw_raw is not None:
+                    rate["cache_write"] = cw_raw * scale
                 self._router_rates[f"nano-gpt/{mid}"] = rate
                 self._router_rates[f"nanogpt/{mid}"] = rate
                 updated = True
@@ -344,6 +531,8 @@ class CostCalculator:
         call_type: str = "",
         tokens_in: int = 0,
         tokens_out: int = 0,
+        cache_read_tokens: int | None = None,
+        cache_write_tokens: int | None = None,
         usage: dict | None = None,
         response: Any = None,
         extra_cost_usd: float = 0.0,
@@ -380,12 +569,34 @@ class CostCalculator:
                 return round((tokens_in * JEV_INPUT_USD_PER_MILLION / 1_000_000.0) + extra, 9), "priced"
             return (round(extra, 9), "priced") if extra > 0 else (None, "unknown")
 
+        if cache_read_tokens is None and cache_write_tokens is None and usage:
+            cache_read_tokens, cache_write_tokens = extract_cache_tokens(
+                usage, call_type=call_type, model=m, tokens_in=tokens_in
+            )
+
         # 4. Cached dynamic router rates (OpenRouter / NanoGPT)
         rate = self._lookup_router_rate(m, prov)
         if rate is not None:
             if tokens_in > 0 or tokens_out > 0 or rate["request"] > 0:
+                t_in = max(0, int(tokens_in))
+                cr = (
+                    min(max(0, int(cache_read_tokens or 0)), t_in)
+                    if "cache_read" in rate
+                    else 0
+                )
+                cw = (
+                    min(max(0, int(cache_write_tokens or 0)), max(0, t_in - cr))
+                    if "cache_write" in rate
+                    else 0
+                )
+                uncached_in = max(0, t_in - cr - cw)
+                in_cost = uncached_in * rate["input"]
+                if cr:
+                    in_cost += cr * rate["cache_read"]
+                if cw:
+                    in_cost += cw * rate["cache_write"]
                 token_cost = (
-                    max(0, int(tokens_in)) * rate["input"]
+                    in_cost
                     + max(0, int(tokens_out)) * rate["output"]
                     + rate["request"]
                 )
@@ -401,6 +612,34 @@ class CostCalculator:
         if extra > 0:
             return round(extra, 9), "priced"
         return None, "unknown"
+
+
+def _cache_stats_dict(
+    *,
+    tracked_calls: int,
+    hit_calls: int,
+    miss_calls: int,
+    tracked_tokens_in: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+) -> dict[str, Any]:
+    tracked_in = max(0, int(tracked_tokens_in or 0))
+    read_tok = min(max(0, int(cache_read_tokens or 0)), tracked_in)
+    write_tok = max(0, int(cache_write_tokens or 0))
+    miss_tok = max(0, tracked_in - read_tok)
+    hit_rate = round(read_tok / tracked_in, 4) if tracked_in > 0 else None
+    miss_rate = round(miss_tok / tracked_in, 4) if tracked_in > 0 else None
+    return {
+        "cache_tracked_calls": int(tracked_calls or 0),
+        "cache_hit_calls": int(hit_calls or 0),
+        "cache_miss_calls": int(miss_calls or 0),
+        "cache_tracked_tokens_in": tracked_in,
+        "cache_read_tokens": read_tok,
+        "cache_write_tokens": write_tok,
+        "cache_miss_tokens": miss_tok,
+        "cache_hit_rate": hit_rate,
+        "cache_miss_rate": miss_rate,
+    }
 
 
 class UsageLedger:
@@ -445,11 +684,20 @@ class UsageLedger:
                         status TEXT NOT NULL DEFAULT 'complete',
                         tokens_in INTEGER NOT NULL DEFAULT 0,
                         tokens_out INTEGER NOT NULL DEFAULT 0,
+                        cache_read_tokens INTEGER,
+                        cache_write_tokens INTEGER,
                         cost_usd REAL,
                         cost_source TEXT NOT NULL DEFAULT 'unknown'
                     )
                     """
                 )
+                existing_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(usage_calls)").fetchall()
+                }
+                if "cache_read_tokens" not in existing_cols:
+                    conn.execute("ALTER TABLE usage_calls ADD COLUMN cache_read_tokens INTEGER")
+                if "cache_write_tokens" not in existing_cols:
+                    conn.execute("ALTER TABLE usage_calls ADD COLUMN cache_write_tokens INTEGER")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_calls(timestamp)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_calls(model)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_module ON usage_calls(module_source)")
@@ -480,8 +728,9 @@ class UsageLedger:
                         """
                         INSERT OR IGNORE INTO usage_calls
                         (id, timestamp, provider, model, module_source, call_type, step,
-                         status, tokens_in, tokens_out, cost_usd, cost_source)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         status, tokens_in, tokens_out, cache_read_tokens, cache_write_tokens,
+                         cost_usd, cost_source)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         rows,
                     )
@@ -499,6 +748,24 @@ class UsageLedger:
         module_src = normalize_module_source(record.get("module_source"), call_type, step)
         tokens_in = max(0, int(record.get("tokens_in") or 0))
         tokens_out = max(0, int(record.get("tokens_out") or 0))
+
+        cache_read_tokens: int | None = None
+        cache_write_tokens: int | None = None
+        if call_type.lower() not in NON_CACHEABLE_CALL_TYPES and model.lower() != "mock":
+            if record.get("cache_read_tokens") is not None or record.get("cache_write_tokens") is not None:
+                cache_read_tokens = _nonneg_int(record.get("cache_read_tokens"))
+                cache_write_tokens = _nonneg_int(record.get("cache_write_tokens"))
+                if cache_read_tokens is None and cache_write_tokens is not None:
+                    cache_read_tokens = 0
+                if cache_write_tokens is None and cache_read_tokens is not None:
+                    cache_write_tokens = 0
+            elif isinstance(record.get("usage"), dict):
+                cache_read_tokens, cache_write_tokens = extract_cache_tokens(
+                    record.get("usage"),
+                    call_type=call_type,
+                    model=model,
+                    tokens_in=tokens_in,
+                )
 
         cost_usd = _finite_nonneg(record.get("estimated_cost_usd"))
         cost_source = str(record.get("cost_source") or "").strip()
@@ -520,6 +787,8 @@ class UsageLedger:
                     call_type=call_type,
                     tokens_in=tokens_in,
                     tokens_out=tokens_out,
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
                     extra_cost_usd=extra,
                 )
         elif not cost_source:
@@ -536,6 +805,8 @@ class UsageLedger:
             status,
             tokens_in,
             tokens_out,
+            cache_read_tokens,
+            cache_write_tokens,
             cost_usd,
             cost_source or "unknown",
         )
@@ -550,8 +821,9 @@ class UsageLedger:
                     """
                     INSERT OR REPLACE INTO usage_calls
                     (id, timestamp, provider, model, module_source, call_type, step,
-                     status, tokens_in, tokens_out, cost_usd, cost_source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     status, tokens_in, tokens_out, cache_read_tokens, cache_write_tokens,
+                     cost_usd, cost_source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     row,
                 )
@@ -608,6 +880,15 @@ class UsageLedger:
             where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
             return where_sql, params
 
+        _cache_agg_sql = """
+            SUM(CASE WHEN cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END) AS cache_tracked_calls,
+            SUM(CASE WHEN cache_read_tokens IS NOT NULL AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS cache_hit_calls,
+            SUM(CASE WHEN cache_read_tokens IS NOT NULL AND cache_read_tokens = 0 THEN 1 ELSE 0 END) AS cache_miss_calls,
+            COALESCE(SUM(CASE WHEN cache_read_tokens IS NOT NULL THEN tokens_in ELSE 0 END), 0) AS cache_tracked_tokens_in,
+            COALESCE(SUM(CASE WHEN cache_read_tokens IS NOT NULL THEN MIN(cache_read_tokens, tokens_in) ELSE 0 END), 0) AS cache_read_tokens,
+            COALESCE(SUM(CASE WHEN cache_write_tokens IS NOT NULL THEN cache_write_tokens ELSE 0 END), 0) AS cache_write_tokens
+        """
+
         with self._lock:
             with self._connect() as conn:
                 # Distinct filter choices across the entire ledger so active filters never hide options.
@@ -662,7 +943,8 @@ class UsageLedger:
                 rows = conn.execute(
                     f"""
                     SELECT timestamp, provider, model, module_source, call_type,
-                           status, tokens_in, tokens_out, cost_usd, cost_source
+                           status, tokens_in, tokens_out, cache_read_tokens, cache_write_tokens,
+                           cost_usd, cost_source
                     FROM usage_calls
                     {where_main}
                     ORDER BY timestamp ASC
@@ -678,7 +960,8 @@ class UsageLedger:
                            COUNT(*) AS calls,
                            COALESCE(SUM(tokens_in), 0) AS tokens_in,
                            COALESCE(SUM(tokens_out), 0) AS tokens_out,
-                           SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unpriced_calls
+                           SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unpriced_calls,
+                           {_cache_agg_sql}
                     FROM usage_calls
                     {where_main}
                     GROUP BY model
@@ -695,7 +978,8 @@ class UsageLedger:
                            COUNT(*) AS calls,
                            COALESCE(SUM(tokens_in), 0) AS tokens_in,
                            COALESCE(SUM(tokens_out), 0) AS tokens_out,
-                           SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unpriced_calls
+                           SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unpriced_calls,
+                           {_cache_agg_sql}
                     FROM usage_calls
                     {where_main}
                     GROUP BY module_source
@@ -711,7 +995,8 @@ class UsageLedger:
                            COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
                            COUNT(*) AS calls,
                            COALESCE(SUM(tokens_in), 0) AS tokens_in,
-                           COALESCE(SUM(tokens_out), 0) AS tokens_out
+                           COALESCE(SUM(tokens_out), 0) AS tokens_out,
+                           {_cache_agg_sql}
                     FROM usage_calls
                     {where_main}
                     GROUP BY call_type
@@ -727,10 +1012,28 @@ class UsageLedger:
         error_calls = 0
         tokens_in_sum = 0
         tokens_out_sum = 0
+        cache_tracked_calls = 0
+        cache_hit_calls = 0
+        cache_miss_calls = 0
+        cache_tracked_tokens_in = 0
+        cache_read_sum = 0
+        cache_write_sum = 0
 
         for r in rows:
-            tokens_in_sum += int(r["tokens_in"] or 0)
+            t_in = int(r["tokens_in"] or 0)
+            tokens_in_sum += t_in
             tokens_out_sum += int(r["tokens_out"] or 0)
+            if r["cache_read_tokens"] is not None:
+                cr = min(max(0, int(r["cache_read_tokens"])), t_in)
+                cw = max(0, int(r["cache_write_tokens"] or 0))
+                cache_tracked_calls += 1
+                cache_tracked_tokens_in += t_in
+                cache_read_sum += cr
+                cache_write_sum += cw
+                if cr > 0:
+                    cache_hit_calls += 1
+                else:
+                    cache_miss_calls += 1
             if r["status"] == "error":
                 error_calls += 1
             if r["cost_usd"] is not None:
@@ -750,6 +1053,16 @@ class UsageLedger:
         def _mod_label(mid: str) -> str:
             return labels_map.get(mid) or mid.replace("wb_", "").replace("_", " ").title()
 
+        def _row_cache(r: sqlite3.Row) -> dict[str, Any]:
+            return _cache_stats_dict(
+                tracked_calls=int(r["cache_tracked_calls"] or 0),
+                hit_calls=int(r["cache_hit_calls"] or 0),
+                miss_calls=int(r["cache_miss_calls"] or 0),
+                tracked_tokens_in=int(r["cache_tracked_tokens_in"] or 0),
+                cache_read_tokens=int(r["cache_read_tokens"] or 0),
+                cache_write_tokens=int(r["cache_write_tokens"] or 0),
+            )
+
         return {
             "range": range_key,
             "granularity": granularity,
@@ -765,6 +1078,14 @@ class UsageLedger:
                 "tokens_in": tokens_in_sum,
                 "tokens_out": tokens_out_sum,
                 "avg_cost_usd": round(total_cost / priced_calls, 8) if priced_calls > 0 else 0.0,
+                **_cache_stats_dict(
+                    tracked_calls=cache_tracked_calls,
+                    hit_calls=cache_hit_calls,
+                    miss_calls=cache_miss_calls,
+                    tracked_tokens_in=cache_tracked_tokens_in,
+                    cache_read_tokens=cache_read_sum,
+                    cache_write_tokens=cache_write_sum,
+                ),
             },
             "buckets": buckets,
             "by_model": [
@@ -775,6 +1096,7 @@ class UsageLedger:
                     "tokens_in": int(r["tokens_in"] or 0),
                     "tokens_out": int(r["tokens_out"] or 0),
                     "unpriced_calls": int(r["unpriced_calls"] or 0),
+                    **_row_cache(r),
                 }
                 for r in by_model_rows
             ],
@@ -787,6 +1109,7 @@ class UsageLedger:
                     "tokens_in": int(r["tokens_in"] or 0),
                     "tokens_out": int(r["tokens_out"] or 0),
                     "unpriced_calls": int(r["unpriced_calls"] or 0),
+                    **_row_cache(r),
                 }
                 for r in by_module_rows
             ],
@@ -797,6 +1120,7 @@ class UsageLedger:
                     "calls": int(r["calls"] or 0),
                     "tokens_in": int(r["tokens_in"] or 0),
                     "tokens_out": int(r["tokens_out"] or 0),
+                    **_row_cache(r),
                 }
                 for r in by_type_rows
             ],
@@ -886,6 +1210,15 @@ class UsageLedger:
                 "calls": 0,
                 "tokens_in": 0,
                 "tokens_out": 0,
+                "cache_tracked_calls": 0,
+                "cache_hit_calls": 0,
+                "cache_miss_calls": 0,
+                "cache_tracked_tokens_in": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "cache_miss_tokens": 0,
+                "cache_hit_rate": None,
+                "cache_miss_rate": None,
             }
             cur = cur + step_delta
             steps += 1
@@ -896,9 +1229,22 @@ class UsageLedger:
             bucket = bucket_map.get(bts)
             if bucket is None:
                 continue
+            t_in = int(r["tokens_in"] or 0)
             bucket["calls"] += 1
-            bucket["tokens_in"] += int(r["tokens_in"] or 0)
+            bucket["tokens_in"] += t_in
             bucket["tokens_out"] += int(r["tokens_out"] or 0)
+            if r["cache_read_tokens"] is not None:
+                cr = min(max(0, int(r["cache_read_tokens"])), t_in)
+                cw = max(0, int(r["cache_write_tokens"] or 0))
+                bucket["cache_tracked_calls"] += 1
+                bucket["cache_tracked_tokens_in"] += t_in
+                bucket["cache_read_tokens"] += cr
+                bucket["cache_write_tokens"] += cw
+                bucket["cache_miss_tokens"] += max(0, t_in - cr)
+                if cr > 0:
+                    bucket["cache_hit_calls"] += 1
+                else:
+                    bucket["cache_miss_calls"] += 1
             if r["cost_usd"] is not None:
                 bucket["base_cost_usd"] += float(r["cost_usd"])
 
@@ -908,5 +1254,9 @@ class UsageLedger:
             running += b["base_cost_usd"]
             b["base_cost_usd"] = round(b["base_cost_usd"], 8)
             b["accumulated_cost_usd"] = round(running, 8)
+            tracked_in = b["cache_tracked_tokens_in"]
+            if tracked_in > 0:
+                b["cache_hit_rate"] = round(b["cache_read_tokens"] / tracked_in, 4)
+                b["cache_miss_rate"] = round(b["cache_miss_tokens"] / tracked_in, 4)
 
         return ordered, granularity

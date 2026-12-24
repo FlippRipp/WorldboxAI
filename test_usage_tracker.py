@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import httpx
@@ -17,6 +18,8 @@ from backend.engine.usage_tracker import (
     OPENROUTER_SEARCH_FEE_USD,
     CostCalculator,
     UsageLedger,
+    extract_cache_tokens,
+    extract_usage_tokens,
     normalize_module_source,
 )
 from backend.sdk.llm_bridge import LLMBridge
@@ -462,3 +465,266 @@ def test_normalize_module_source():
     assert normalize_module_source("", "reader", "intro:known_locations") == "wb_worldgen"
     assert normalize_module_source("", "storyteller", "storyteller_node") == "core"
     assert normalize_module_source("", "image_gen", "novita:image") == "wb_image_gen"
+
+
+def test_extract_cache_and_usage_tokens_across_providers():
+    # OpenAI / OpenRouter / LiteLLM normalized format
+    t_in, t_out, cr, cw = extract_usage_tokens(
+        {
+            "prompt_tokens": 10_000,
+            "completion_tokens": 400,
+            "prompt_tokens_details": {"cached_tokens": 7_500, "cache_write_tokens": 1_000},
+        },
+        call_type="storyteller",
+        model="openrouter/anthropic/claude-sonnet-4",
+    )
+    assert (t_in, t_out, cr, cw) == (10_000, 400, 7_500, 1_000)
+
+    # Anthropic native format (input_tokens excludes cache_read & cache_creation)
+    t_in, t_out, cr, cw = extract_usage_tokens(
+        {
+            "input_tokens": 500,
+            "cache_read_input_tokens": 4_000,
+            "cache_creation_input_tokens": 500,
+            "output_tokens": 250,
+        },
+        call_type="storyteller",
+        model="anthropic/claude-sonnet-4",
+    )
+    assert (t_in, t_out, cr, cw) == (5_000, 250, 4_000, 500)
+
+    # DeepSeek native format
+    assert extract_cache_tokens(
+        {"prompt_tokens": 3_000, "prompt_cache_hit_tokens": 2_400, "prompt_cache_miss_tokens": 600},
+        call_type="reader",
+    ) == (2_400, 0)
+
+    # Gemini native format
+    assert extract_cache_tokens(
+        {"prompt_tokens": 2_000, "cached_content_token_count": 1_500},
+        call_type="storyteller",
+    ) == (1_500, 0)
+
+    # Full cache miss on a live completion where provider omits cache fields
+    assert extract_cache_tokens(
+        {"prompt_tokens": 1_200, "completion_tokens": 80},
+        call_type="storyteller",
+        model="openai/gpt-4o-mini",
+    ) == (0, 0)
+
+    # Non-cacheable call types and mock models return (None, None)
+    assert extract_cache_tokens({"prompt_tokens": 500}, call_type="embedding") == (None, None)
+    assert extract_cache_tokens({"prompt_tokens": 500}, call_type="decision") == (None, None)
+    assert extract_cache_tokens({"prompt_tokens": 500}, call_type="image_gen") == (None, None)
+    assert extract_cache_tokens({"prompt_tokens": 500}, call_type="storyteller", model="mock") == (None, None)
+
+
+def test_router_pricing_uses_cache_read_and_write_rates(tmp_path):
+    cache_file = tmp_path / "pricing_cache.json"
+    calc = CostCalculator(cache_file)
+    calc.update_openrouter_models([
+        {
+            "id": "anthropic/cached-model",
+            "pricing": {
+                "prompt": "0.000003",
+                "completion": "0.000015",
+                "input_cache_read": "0.0000003",
+                "input_cache_write": "0.00000375",
+            },
+        },
+    ])
+
+    reloaded = CostCalculator(cache_file)
+    cost, src = reloaded.resolve_cost(
+        model="openrouter/anthropic/cached-model",
+        provider="openrouter",
+        tokens_in=10_000,
+        tokens_out=500,
+        cache_read_tokens=7_000,
+        cache_write_tokens=1_000,
+    )
+    assert src == "priced"
+    # uncached = 2000 * 3e-6 + cache_read = 7000 * 3e-7 + cache_write = 1000 * 3.75e-6 + out = 500 * 1.5e-5
+    expected = 2_000 * 0.000003 + 7_000 * 0.0000003 + 1_000 * 0.00000375 + 500 * 0.000015
+    assert cost == pytest.approx(expected)
+
+
+def test_usage_ledger_migrates_legacy_db_and_aggregates_cache_hit_miss(tmp_path):
+    db_path = tmp_path / "llm_usage.db"
+    base_ts = 1_760_000_000.0
+
+    # Create a pre-migration DB without cache_read_tokens / cache_write_tokens columns.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE usage_calls (
+                id TEXT PRIMARY KEY,
+                timestamp REAL NOT NULL,
+                provider TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                module_source TEXT NOT NULL DEFAULT 'core',
+                call_type TEXT NOT NULL DEFAULT '',
+                step TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'complete',
+                tokens_in INTEGER NOT NULL DEFAULT 0,
+                tokens_out INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL,
+                cost_source TEXT NOT NULL DEFAULT 'unknown'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO usage_calls
+            (id, timestamp, provider, model, module_source, call_type, step,
+             status, tokens_in, tokens_out, cost_usd, cost_source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("legacy1", base_ts - 3600, "openrouter", "openrouter/openai/gpt-4o", "core", "storyteller",
+             "storyteller_node", "complete", 9000, 300, 0.05, "reported"),
+        )
+        conn.commit()
+
+    ledger = UsageLedger(tmp_path)
+    # New calls: 1 hit (80% cached), 1 full miss (0% cached), 1 embedding (non-cacheable)
+    ledger.record_call({
+        "id": "hit1",
+        "timestamp": base_ts - 1800,
+        "provider": "openrouter",
+        "model": "openrouter/openai/gpt-4o",
+        "module_source": "core",
+        "call_type": "storyteller",
+        "step": "storyteller_node",
+        "status": "complete",
+        "tokens_in": 10_000,
+        "tokens_out": 200,
+        "cache_read_tokens": 8_000,
+        "cache_write_tokens": 500,
+        "estimated_cost_usd": 0.02,
+        "cost_source": "reported",
+    })
+    ledger.record_call({
+        "id": "miss1",
+        "timestamp": base_ts - 900,
+        "provider": "openrouter",
+        "model": "openrouter/openai/gpt-4o",
+        "module_source": "wb_worldgen",
+        "call_type": "world_build",
+        "step": "world_build:lore",
+        "status": "complete",
+        "tokens_in": 2_000,
+        "tokens_out": 300,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "estimated_cost_usd": 0.01,
+        "cost_source": "reported",
+    })
+    ledger.record_call({
+        "id": "emb1",
+        "timestamp": base_ts - 300,
+        "provider": "openrouter",
+        "model": "openrouter/openai/text-embedding-3-small",
+        "module_source": "core",
+        "call_type": "embedding",
+        "step": "rag",
+        "status": "complete",
+        "tokens_in": 50_000,
+        "tokens_out": 0,
+        "estimated_cost_usd": 0.001,
+        "cost_source": "reported",
+    })
+
+    summary = ledger.query_summary(range_key="24h", now_ts=base_ts)
+    totals = summary["totals"]
+
+    # Legacy row + embedding are excluded from cache_tracked_tokens_in (only 10k + 2k = 12k)
+    assert totals["calls"] == 4
+    assert totals["cache_tracked_calls"] == 2
+    assert totals["cache_hit_calls"] == 1
+    assert totals["cache_miss_calls"] == 1
+    assert totals["cache_tracked_tokens_in"] == 12_000
+    assert totals["cache_read_tokens"] == 8_000
+    assert totals["cache_write_tokens"] == 500
+    assert totals["cache_miss_tokens"] == 4_000
+    assert totals["cache_hit_rate"] == pytest.approx(8_000 / 12_000, rel=1e-3)
+    assert totals["cache_miss_rate"] == pytest.approx(4_000 / 12_000, rel=1e-3)
+
+    by_type = {r["call_type"]: r for r in summary["by_call_type"]}
+    assert by_type["storyteller"]["cache_hit_rate"] == pytest.approx(0.8)
+    assert by_type["storyteller"]["cache_miss_tokens"] == 2_000
+    assert by_type["world_build"]["cache_hit_rate"] == pytest.approx(0.0)
+    assert by_type["world_build"]["cache_miss_calls"] == 1
+    assert by_type["embedding"]["cache_tracked_calls"] == 0
+    assert by_type["embedding"]["cache_hit_rate"] is None
+
+    # Time buckets include cache totals
+    cache_buckets = [b for b in summary["buckets"] if b["cache_tracked_tokens_in"] > 0]
+    assert sum(b["cache_read_tokens"] for b in cache_buckets) == 8_000
+    assert sum(b["cache_miss_tokens"] for b in cache_buckets) == 4_000
+
+
+def test_llm_service_propagates_cache_tokens_to_inspector_and_ledger(tmp_path, monkeypatch):
+    ledger = UsageLedger(tmp_path)
+    inspector = LLMInspector()
+    inspector.set_usage_ledger(ledger)
+
+    svc = LLMService(mode="live")
+    svc.set_inspector(inspector)
+    svc.set_cost_calculator(ledger.cost_calculator)
+    svc.reconfigure("openrouter", {
+        "api_key": "or-key",
+        "storyteller_model": "openrouter/openai/gpt-4o-mini",
+        "reader_model": "openrouter/openai/gpt-4o-mini",
+    })
+
+    async def fake_acompletion(**kwargs):
+        if kwargs.get("stream"):
+            async def gen():
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="Hi", reasoning_content=""))],
+                    usage=SimpleNamespace(to_dict=lambda: {
+                        "prompt_tokens": 4_000,
+                        "completion_tokens": 100,
+                        "prompt_tokens_details": {"cached_tokens": 3_000},
+                        "cost": 0.001,
+                    }),
+                )
+            return gen()
+        # Non-streaming full cache miss (provider omits prompt_tokens_details)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")],
+            usage=SimpleNamespace(to_dict=lambda: {
+                "prompt_tokens": 1_000,
+                "completion_tokens": 50,
+                "cost": 0.0005,
+            }),
+        )
+
+    monkeypatch.setattr(llm_mod, "acompletion", fake_acompletion)
+
+    async def run_calls():
+        await svc.generate_story_from_messages(
+            [{"role": "user", "content": "Look around"}],
+            streaming_callback=lambda tok: asyncio.sleep(0),
+            inspector_ctx={"call_type": "storyteller", "step": "storyteller_node"},
+        )
+        await svc.simple_completion(
+            [{"role": "user", "content": "Parse"}],
+            inspector_ctx={"call_type": "reader", "step": "reader_node"},
+        )
+
+    asyncio.run(run_calls())
+
+    calls = {c["call_type"]: c for c in inspector.get_calls()}
+    assert calls["storyteller"]["cache_read_tokens"] == 3_000
+    assert calls["storyteller"]["cache_miss_tokens"] == 1_000
+    assert calls["reader"]["cache_read_tokens"] == 0
+    assert calls["reader"]["cache_miss_tokens"] == 1_000
+
+    summary = ledger.query_summary(range_key="all")
+    assert summary["totals"]["cache_read_tokens"] == 3_000
+    assert summary["totals"]["cache_miss_tokens"] == 2_000
+    assert summary["totals"]["cache_hit_calls"] == 1
+    assert summary["totals"]["cache_miss_calls"] == 1
+    assert summary["totals"]["cache_hit_rate"] == pytest.approx(0.6)
+    assert summary["totals"]["cache_miss_rate"] == pytest.approx(0.4)

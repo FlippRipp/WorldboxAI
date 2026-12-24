@@ -19,6 +19,8 @@ class LLMCallRecord:
     duration_ms: int = 0
     tokens_in: int = 0
     tokens_out: int = 0
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
     input_summary: str = ""
     output_summary: str = ""
     full_input: Any = None
@@ -149,6 +151,8 @@ class LLMInspector:
                 "pricing_date",
                 "provider",
                 "cost_source",
+                "cache_read_tokens",
+                "cache_write_tokens",
             }:
                 setattr(record, key, value)
 
@@ -221,6 +225,11 @@ class LLMInspector:
         return text
 
     def _record_to_dict(self, r: LLMCallRecord) -> dict:
+        cache_miss_tokens = (
+            max(0, int(r.tokens_in or 0) - min(max(0, int(r.cache_read_tokens)), max(0, int(r.tokens_in or 0))))
+            if r.cache_read_tokens is not None
+            else None
+        )
         return {
             "id": r.id,
             "timestamp": r.timestamp,
@@ -234,6 +243,9 @@ class LLMInspector:
             "duration_ms": r.duration_ms,
             "tokens_in": r.tokens_in,
             "tokens_out": r.tokens_out,
+            "cache_read_tokens": r.cache_read_tokens,
+            "cache_write_tokens": r.cache_write_tokens,
+            "cache_miss_tokens": cache_miss_tokens,
             "input_summary": r.input_summary,
             "output_summary": r.output_summary,
             "full_input": r.full_input,
