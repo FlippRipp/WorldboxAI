@@ -1145,6 +1145,176 @@ def test_fold_user_input_skips_continue_turns_and_user_message_override():
     assert opening_users[-1]["content"] == "Begin the story."
 
 
+def test_cache_dynamic_state_bottom_keeps_prefix_identical_across_turns():
+    compiler = PromptCompiler()
+    pipeline = [
+        {
+            "id": "core_rules",
+            "type": "static_text",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "display_name": "Core Rules",
+            "category": "system_prompt",
+            "generation_types": None,
+            "config": {"text": "Static narrator rules."},
+        },
+        {
+            "id": "engine_context",
+            "type": "engine_context",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "display_name": "Engine Context",
+            "category": "utility",
+            "generation_types": None,
+            "config": {"empty_text": ""},
+        },
+        {
+            "id": "chat_history",
+            "type": "chat_history",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "display_name": "Chat History",
+            "category": "utility",
+            "generation_types": None,
+            "config": {"max_turns": None},
+        },
+        {
+            "id": "bolt_cot",
+            "type": "static_text",
+            "source": "user",
+            "enabled": True,
+            "role_type": "user",
+            "placement": "chat_injection",
+            "depth": 0,
+            "display_name": "BOLT CoT",
+            "category": "utility",
+            "generation_types": None,
+            "config": {"text": "Think carefully before replying."},
+        },
+    ]
+
+    def make_module_blocks(time_str: str, hp: int):
+        return [
+            {
+                "id": "wb_time_tracker:time_context",
+                "type": "module_prompt",
+                "source": "module:wb_time_tracker",
+                "enabled": True,
+                "role_type": "system",
+                "placement": "system_relative",
+                "depth": None,
+                "config": {"text": f"<time>{time_str}</time>"},
+            },
+            {
+                "id": "wb_core_rpg:character_sheet",
+                "type": "module_prompt",
+                "source": "module:wb_core_rpg",
+                "enabled": True,
+                "role_type": "system",
+                "placement": "system_relative",
+                "depth": None,
+                "config": {"text": f"<rpg>HP: {hp}/20</rpg>"},
+            },
+            {
+                "id": "wb_plot_director:plot_thread",
+                "type": "module_prompt",
+                "source": "module:wb_plot_director",
+                "enabled": True,
+                "role_type": "system",
+                "placement": "chat_injection",
+                "depth": 0,
+                "config": {"text": "<plot>Find the silver key.</plot>"},
+            },
+        ]
+
+    turn1_state = {
+        "input_text": "I open the tavern door.",
+        "current_context": ["<memory>Met the blacksmith.</memory>"],
+        "story_style": {"themes": "Mystery"},
+        "chat_messages": [
+            {"role": "user", "content": "I arrive in the village."},
+            {"role": "ai", "content": "Rain pelts the cobblestones."},
+        ],
+    }
+
+    # Off by default: engine_context sits before chat_history.
+    off_res = compiler.compile(turn1_state, pipeline, module_blocks=make_module_blocks("09:00", 20))
+    off_trace = {e["id"]: e for e in off_res["trace"]}
+    assert off_trace["engine_context"]["message_index"] < off_trace["chat_history"]["message_index"]
+
+    # Turn 1 with beta toggle ON: static rules -> chat_history -> user input -> dynamic state -> depth-0 directives.
+    t1 = compiler.compile(
+        turn1_state,
+        pipeline,
+        module_blocks=make_module_blocks("09:00", 20),
+        cache_dynamic_state_bottom=True,
+    )
+    t1_trace = {e["id"]: e for e in t1["trace"]}
+    assert t1_trace["core_rules"]["message_index"] == 0
+    assert t1_trace["chat_history"]["message_index"] == 1
+    assert t1_trace["engine_context"]["placement"] == "chat_injection"
+    assert t1_trace["engine_context"]["depth"] == 0
+    assert t1_trace["engine_context"]["message_index"] > t1_trace["chat_history"]["message_index"]
+    assert t1_trace["wb_time_tracker:time_context"]["message_index"] > t1_trace["chat_history"]["message_index"]
+    assert t1_trace["wb_core_rpg:character_sheet"]["message_index"] > t1_trace["chat_history"]["message_index"]
+    # Dynamic state lands before standard depth-0 directives (BOLT CoT, plot_thread, story_style).
+    assert t1_trace["engine_context"]["message_index"] < t1_trace["bolt_cot"]["message_index"]
+    assert t1_trace["wb_core_rpg:character_sheet"]["message_index"] < t1_trace["bolt_cot"]["message_index"]
+
+    # Turn 2: RAG memories, clock, and HP all change, and Turn 1 is appended to chat_history.
+    turn2_state = {
+        "input_text": "I order an ale.",
+        "current_context": ["<memory>The innkeeper eyes your sword.</memory>"],
+        "story_style": {"themes": "Mystery"},
+        "chat_messages": [
+            {"role": "user", "content": "I arrive in the village."},
+            {"role": "ai", "content": "Rain pelts the cobblestones."},
+            {"role": "user", "content": "I open the tavern door."},
+            {"role": "ai", "content": "Warm hearthlight spills across the floor."},
+        ],
+    }
+    t2 = compiler.compile(
+        turn2_state,
+        pipeline,
+        module_blocks=make_module_blocks("09:15", 17),
+        cache_dynamic_state_bottom=True,
+    )
+
+    # Everything up to and including Turn 1's user message (indices 0..3) is byte-identical!
+    assert t1["messages"][:4] == t2["messages"][:4]
+    assert t1["messages"][3] == {"role": "user", "content": "I open the tavern door."}
+
+    # Also verify prefix stability when combined with strict_post_processing=True.
+    t1_strict = compiler.compile(
+        turn1_state,
+        pipeline,
+        module_blocks=make_module_blocks("09:00", 20),
+        strict_post_processing=True,
+        cache_dynamic_state_bottom=True,
+    )
+    t2_strict = compiler.compile(
+        turn2_state,
+        pipeline,
+        module_blocks=make_module_blocks("09:15", 17),
+        strict_post_processing=True,
+        cache_dynamic_state_bottom=True,
+    )
+    # System message + all prior chat_history turns (indices 0..2) stay byte-identical!
+    assert t1_strict["messages"][:3] == t2_strict["messages"][:3]
+    assert t2_strict["messages"][-1]["role"] == "user"
+    assert "<time>09:15</time>" in t2_strict["messages"][-1]["content"]
+    assert "<rpg>HP: 17/20</rpg>" in t2_strict["messages"][-1]["content"]
+
+
 def test_engine_graph_fold_user_input_setting_applies_to_preview_and_storyteller():
     async def run():
         previous_mode = os.environ.get("LLM_MODE")
@@ -1198,6 +1368,52 @@ def test_engine_graph_fold_user_input_setting_applies_to_preview_and_storyteller
             assert sent_assistants[-1]["content"] == preview_assistants[-1]["content"]
             assert sent_users[-1]["content"] == FOLDED_USER_INPUT_CONTINUE_PROMPT
             assert state["chat_messages"][-1]["content"] == "The magistrate shuts the ledger with a snap."
+        finally:
+            if previous_mode is None:
+                os.environ.pop("LLM_MODE", None)
+            else:
+                os.environ["LLM_MODE"] = previous_mode
+
+    asyncio.run(run())
+
+
+def test_engine_graph_cache_dynamic_state_bottom_setting_defaults_off_and_applies():
+    async def run():
+        previous_mode = os.environ.get("LLM_MODE")
+        os.environ["LLM_MODE"] = "mock"
+        try:
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            registry = ModuleRegistry(os.path.join(base_dir, "modules"))
+            registry.load_all_modules()
+            engine = EngineGraph(registry)
+            assert engine.settings.get("prompt.cache_dynamic_state_bottom") is False
+
+            state = {
+                "active_save_id": "cache_bottom_test",
+                "input_text": "I step inside.",
+                "module_data": {
+                    "wb_time_tracker": {"day": 1, "hour": 10, "minute": 30},
+                    "wb_core_rpg": {"hp": 18, "max_hp": 20},
+                },
+                "module_configs": {"wb_core_rpg": {"progression_system": "xp"}},
+                "characters": {"default_player": {"name": "Corvus"}},
+                "current_context": ["<scene>Dusty library.</scene>"],
+                "history": ["The heavy oak door creaks open."],
+                "chat_messages": [{"role": "ai", "content": "The heavy oak door creaks open."}],
+                "turn": 1,
+            }
+
+            preview_off = await engine.compile_prompt_preview(state, state.get("prompt_pipeline"))
+            off_trace = {e["id"]: e for e in preview_off["trace"]}
+            assert off_trace["engine_context"]["message_index"] < off_trace["chat_history"]["message_index"]
+
+            await engine.settings.update({"prompt.cache_dynamic_state_bottom": True}, scope="global")
+            assert engine.settings.get("prompt.cache_dynamic_state_bottom") is True
+            preview_on = await engine.compile_prompt_preview(state, state.get("prompt_pipeline"))
+            on_trace = {e["id"]: e for e in preview_on["trace"]}
+            assert on_trace["engine_context"]["message_index"] > on_trace["chat_history"]["message_index"]
+            assert on_trace["engine_context"]["placement"] == "chat_injection"
+            assert on_trace["engine_context"]["depth"] == 0
         finally:
             if previous_mode is None:
                 os.environ.pop("LLM_MODE", None)

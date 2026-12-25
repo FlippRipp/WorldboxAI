@@ -177,6 +177,13 @@ class EngineGraph:
             description="For models with over-eager user-message filters: append the latest user message (labeled as a user message) to the end of the previous assistant output and send a neutral continuation cue as the final user turn. Leaves saved chat history untouched.",
             is_global=True,
         )
+        self.settings.register(
+            "prompt.cache_dynamic_state_bottom", "toggle", False,
+            label="Dynamic State at Bottom (Beta)",
+            category="Prompt",
+            description="Improve prompt caching by moving per-turn dynamic state (Engine Context, RAG memories, time, inventory, RPG sheet) below chat history at depth 0 so the static system prompt and growing transcript stay identical across turns.",
+            is_global=True,
+        )
 
     def _strict_post_processing_enabled(self) -> bool:
         settings = getattr(self, "settings", None)
@@ -185,6 +192,10 @@ class EngineGraph:
     def _fold_user_input_enabled(self) -> bool:
         settings = getattr(self, "settings", None)
         return bool(settings and settings.get("prompt.fold_user_input_into_assistant"))
+
+    def _cache_dynamic_state_bottom_enabled(self) -> bool:
+        settings = getattr(self, "settings", None)
+        return bool(settings and settings.get("prompt.cache_dynamic_state_bottom"))
 
     def register_story_source(self, source_type: str, provider):
         """Register a story-source provider (e.g. the world module's world source).
@@ -665,6 +676,7 @@ class EngineGraph:
             pipeline=normalized_pipeline,
             module_blocks=module_prompt_blocks,
             strict_post_processing=self._strict_post_processing_enabled(),
+            cache_dynamic_state_bottom=self._cache_dynamic_state_bottom_enabled(),
             opening_blocks=[opening_block],
             replace_storyteller_task=True,
             force_story_style_voice=True,
@@ -1218,6 +1230,7 @@ class EngineGraph:
 
         strict_pp = self._strict_post_processing_enabled()
         fold_input = self._fold_user_input_enabled()
+        cache_bottom = self._cache_dynamic_state_bottom_enabled()
         if needs_rewrite and veto_retries < VETO_MAX_RETRIES:
             veto_reason = state.get("veto_reason", "Unknown validation failure")
             print(f"[Node: Storyteller] REWRITE attempt {veto_retries + 1}/{VETO_MAX_RETRIES}: {veto_reason[:100]}")
@@ -1227,6 +1240,7 @@ class EngineGraph:
                 validation_veto=f"PREVIOUS RESPONSE REJECTED by module validation. REASON: {veto_reason}\n\nRewrite your narration. The rejected action must not appear in the new response.",
                 strict_post_processing=strict_pp,
                 fold_user_input=fold_input,
+                cache_dynamic_state_bottom=cache_bottom,
             )
         else:
             compiled_prompt = self.prompt_compiler.compile(
@@ -1234,6 +1248,7 @@ class EngineGraph:
                 module_blocks=module_prompt_blocks,
                 strict_post_processing=strict_pp,
                 fold_user_input=fold_input,
+                cache_dynamic_state_bottom=cache_bottom,
             )
 
         # Don't stream on veto rewrites — the first attempt already sent tokens to
@@ -1331,6 +1346,7 @@ class EngineGraph:
             module_blocks=module_prompt_blocks,
             strict_post_processing=self._strict_post_processing_enabled(),
             fold_user_input=self._fold_user_input_enabled(),
+            cache_dynamic_state_bottom=self._cache_dynamic_state_bottom_enabled(),
         )
 
     async def _module_prompt_blocks(self, state: WorldState) -> list[dict]:

@@ -28,6 +28,11 @@ ALLOWED_GENERATION_TYPES = {"storytelling", "world_building", "character_creatio
 # Default insertion order for chat_injection blocks; matches the lorebook
 # entry default so pipeline blocks and lore injections share one scale.
 DEFAULT_INJECTION_ORDER = 100
+# Block types holding per-turn volatile state that break prompt-cache prefixes
+# when left in system_relative above chat_history. When the beta toggle is on,
+# they are relocated to depth 0 ahead of standard depth-0 directives (order 100).
+DYNAMIC_STATE_BLOCK_TYPES = {"engine_context", "module_prompt"}
+CACHE_DYNAMIC_STATE_ORDER = 50
 
 # Injected as the final user turn when the player sends an empty message ("continue"):
 # the normal context is compiled, minus any player input, plus this in-world grounded
@@ -485,6 +490,7 @@ class PromptCompiler:
         generation_type: str | None = None,
         strict_post_processing: bool | None = None,
         fold_user_input: bool | None = None,
+        cache_dynamic_state_bottom: bool | None = None,
         *,
         opening_blocks: list[dict[str, Any]] | None = None,
         replace_storyteller_task: bool = False,
@@ -501,6 +507,11 @@ class PromptCompiler:
             bool(state.get("fold_user_input_into_assistant", False))
             if fold_user_input is None
             else bool(fold_user_input)
+        )
+        cache_bottom = (
+            bool(state.get("cache_dynamic_state_bottom", False))
+            if cache_dynamic_state_bottom is None
+            else bool(cache_dynamic_state_bottom)
         )
         blocks = self.normalize_pipeline(pipeline if pipeline is not None else state.get("prompt_pipeline"))
         generation_type = generation_type or "storytelling"
@@ -647,7 +658,17 @@ class PromptCompiler:
                 continue
 
             message = {"role": block["role_type"], "content": content}
-            if block["placement"] == "system_relative":
+            if (
+                cache_bottom
+                and block["placement"] == "system_relative"
+                and block["type"] in DYNAMIC_STATE_BLOCK_TYPES
+            ):
+                relocated = dict(block)
+                relocated["placement"] = "chat_injection"
+                relocated["depth"] = 0
+                relocated["order"] = CACHE_DYNAMIC_STATE_ORDER
+                chat_injections.append((relocated, message))
+            elif block["placement"] == "system_relative":
                 entry = self._trace(block)
                 trace.append(entry)
                 system_entries.append((message, entry))

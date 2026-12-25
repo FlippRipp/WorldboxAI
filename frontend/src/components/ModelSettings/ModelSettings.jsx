@@ -142,6 +142,8 @@ export default function ModelSettings({ onBack, embedded = false }) {
   const [strictSaving, setStrictSaving] = useState(false);
   const [foldUserInput, setFoldUserInput] = useState(false);
   const [foldSaving, setFoldSaving] = useState(false);
+  const [cacheDynamicBottom, setCacheDynamicBottom] = useState(false);
+  const [cacheDynamicSaving, setCacheDynamicSaving] = useState(false);
   const endpointRequests = useRef(new Map());
 
   const fetchUpstreamProviders = useCallback((model, refresh = false) => {
@@ -190,6 +192,8 @@ export default function ModelSettings({ onBack, embedded = false }) {
               setStrictPostProcessing(Boolean(s.value ?? s.default));
             } else if (s.key === 'prompt.fold_user_input_into_assistant') {
               setFoldUserInput(Boolean(s.value ?? s.default));
+            } else if (s.key === 'prompt.cache_dynamic_state_bottom') {
+              setCacheDynamicBottom(Boolean(s.value ?? s.default));
             }
           }
         }
@@ -220,6 +224,19 @@ export default function ModelSettings({ onBack, embedded = false }) {
           setFoldUserInput(prev);
         })
         .finally(() => setFoldSaving(false));
+      return nextVal;
+    });
+  }, []);
+
+  const handleToggleCacheDynamicBottom = useCallback(async (_key, nextVal) => {
+    setCacheDynamicBottom((prev) => {
+      setCacheDynamicSaving(true);
+      api.updateSettings({ 'prompt.cache_dynamic_state_bottom': nextVal }, 'global')
+        .catch((e) => {
+          console.error('Failed to update Dynamic State at Bottom:', e);
+          setCacheDynamicBottom(prev);
+        })
+        .finally(() => setCacheDynamicSaving(false));
       return nextVal;
     });
   }, []);
@@ -387,9 +404,9 @@ export default function ModelSettings({ onBack, embedded = false }) {
 
         <JevSettings activeProvider={activeId} />
 
-        {/* Prompt Compatibility (applies globally across providers) */}
+        {/* Prompt Compatibility & Caching (applies globally across providers) */}
         <div className="mb-6 p-4 rounded-xl bg-gray-800/50 border border-gray-700 space-y-3">
-          <h3 className="text-sm font-semibold text-gray-200">Prompt Compatibility</h3>
+          <h3 className="text-sm font-semibold text-gray-200">Prompt Compatibility &amp; Caching</h3>
           <FieldInput
             fieldKey="strict_post_processing"
             fdef={{
@@ -412,6 +429,19 @@ export default function ModelSettings({ onBack, embedded = false }) {
             onChange={handleToggleFoldUserInput}
             disabled={foldSaving}
           />
+          <div className="pt-3 border-t border-gray-700/60">
+            <FieldInput
+              fieldKey="cache_dynamic_state_bottom"
+              fdef={{
+                type: 'toggle',
+                label: 'Dynamic State at Bottom (Beta)',
+                description: 'Improve prompt caching by moving per-turn dynamic state (Engine Context, RAG memories, time, inventory, RPG sheet) below chat history at depth 0 so the static system prompt and growing transcript stay identical across turns.',
+              }}
+              value={cacheDynamicBottom}
+              onChange={handleToggleCacheDynamicBottom}
+              disabled={cacheDynamicSaving}
+            />
+          </div>
         </div>
 
         {/* Provider dropdown */}

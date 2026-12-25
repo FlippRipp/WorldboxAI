@@ -455,6 +455,8 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
   const [strictSaving, setStrictSaving] = useState(false);
   const [foldUserInput, setFoldUserInput] = useState(false);
   const [foldSaving, setFoldSaving] = useState(false);
+  const [cacheDynamicBottom, setCacheDynamicBottom] = useState(false);
+  const [cacheDynamicSaving, setCacheDynamicSaving] = useState(false);
   const importFileRef = useRef(null);
   const stImportRef = useRef(null);
   const addMenuRef = useRef(null);
@@ -500,6 +502,8 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
             setStrictPostProcessing(Boolean(s.value ?? s.default));
           } else if (s.key === 'prompt.fold_user_input_into_assistant') {
             setFoldUserInput(Boolean(s.value ?? s.default));
+          } else if (s.key === 'prompt.cache_dynamic_state_bottom') {
+            setCacheDynamicBottom(Boolean(s.value ?? s.default));
           }
         }
       }
@@ -541,6 +545,25 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
       setError(err.message || 'Failed to update Append User Message to Last Output.');
     } finally {
       setFoldSaving(false);
+    }
+  };
+
+  const handleToggleCacheDynamicBottom = async (nextVal) => {
+    const prev = cacheDynamicBottom;
+    setCacheDynamicBottom(nextVal);
+    setCacheDynamicSaving(true);
+    setError('');
+    try {
+      await api.updateSettings({ 'prompt.cache_dynamic_state_bottom': nextVal }, 'global');
+      if (!standalone && preview && onPreview) {
+        const updatedPreview = await onPreview(draft);
+        setPreview(updatedPreview);
+      }
+    } catch (err) {
+      setCacheDynamicBottom(prev);
+      setError(err.message || 'Failed to update Dynamic State at Bottom.');
+    } finally {
+      setCacheDynamicSaving(false);
     }
   };
 
@@ -1006,6 +1029,31 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
                       aria-label="Append User Message to Last Output"
                     />
                     <div className="w-11 h-6 bg-gray-600 peer-focus:outline-none rounded-full peer peer-disabled:opacity-50 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-purple-600" />
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 rounded-lg border border-gray-700 bg-gray-900/70 p-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-gray-200 flex items-center gap-2">
+                      <span>Dynamic State at Bottom</span>
+                      <span className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-cyan-950/70 border border-cyan-700/60 text-cyan-300">
+                        Beta
+                      </span>
+                    </div>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      Improve prompt caching by moving per-turn dynamic state (Engine Context, RAG memories, time, inventory, RPG sheet) below chat history at depth 0 so the static system prompt and growing transcript stay identical across turns.
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={cacheDynamicBottom}
+                      disabled={cacheDynamicSaving}
+                      onChange={(e) => handleToggleCacheDynamicBottom(e.target.checked)}
+                      className="sr-only peer"
+                      aria-label="Dynamic State at Bottom (Beta)"
+                    />
+                    <div className="w-11 h-6 bg-gray-600 peer-focus:outline-none rounded-full peer peer-disabled:opacity-50 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-cyan-600" />
                   </label>
                 </div>
               </div>
