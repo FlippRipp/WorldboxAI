@@ -1,3 +1,6 @@
+import { useEffect, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../../lib/clipboard';
+
 const TYPE_COLORS = {
   decision:       { bg: 'bg-cyan-900/30', text: 'text-cyan-300', border: 'border-cyan-700/50', icon: '⚡' },
   storyteller:    { bg: 'bg-purple-900/30', text: 'text-purple-300', border: 'border-purple-700/50', icon: '📖' },
@@ -47,6 +50,24 @@ function formatCallCost(cost) {
 }
 
 export default function LLMCallCard({ call, expanded, onToggle }) {
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
+
+  const handleCopy = async () => {
+    const ok = await copyTextToClipboard(JSON.stringify(call, null, 2));
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1500);
+  };
+
   const colors = TYPE_COLORS[call.call_type] || TYPE_COLORS.storyteller;
   const isRunning = call.status === 'running';
   const isCancelled = call.status === 'cancelled';
@@ -64,58 +85,87 @@ export default function LLMCallCard({ call, expanded, onToggle }) {
   return (
     <div className={`border ${hasError ? 'border-red-700/80 bg-red-950/20' : colors.border} ${colors.bg} rounded-lg overflow-hidden ${isRunning ? 'ring-1 ring-amber-500/40' : ''}`}>
       {/* Collapsed row */}
-      <button
-        onClick={onToggle}
-        className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-white/5 transition-colors"
-      >
-        <span className="text-sm">{colors.icon}</span>
-        <span className={`text-xs font-medium ${colors.text} min-w-0`}>{call.call_label}</span>
-        <span className="text-xs text-gray-500 truncate flex-1">{call.model}</span>
-        {call.module_source && (
-          <span className="text-[10px] bg-gray-800 px-1.5 py-0.5 rounded text-gray-400">
-            {call.module_source}
-          </span>
-        )}
-        {hasError && <span className="text-xs text-red-400">ERR</span>}
-        {isCancelled && <span className="text-[10px] text-gray-400 uppercase">stopped</span>}
-        {/* Status / duration */}
-        {isRunning ? (
-          <span className="flex items-center gap-1 text-[10px] text-amber-300 w-16 justify-end">
-            <svg className="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
-              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.4 0 0 5.4 0 12h4z" />
+      <div className="flex items-center hover:bg-white/5 transition-colors">
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={expanded}
+          className="flex-1 min-w-0 flex items-center gap-2 pl-3 pr-1 py-2 text-left"
+        >
+          <span className="text-sm">{colors.icon}</span>
+          <span className={`text-xs font-medium ${colors.text} min-w-0`}>{call.call_label}</span>
+          <span className="text-xs text-gray-500 truncate flex-1">{call.model}</span>
+          {call.module_source && (
+            <span className="text-[10px] bg-gray-800 px-1.5 py-0.5 rounded text-gray-400">
+              {call.module_source}
+            </span>
+          )}
+          {hasError && <span className="text-xs text-red-400">ERR</span>}
+          {isCancelled && <span className="text-[10px] text-gray-400 uppercase">stopped</span>}
+          {/* Status / duration */}
+          {isRunning ? (
+            <span className="flex items-center gap-1 text-[10px] text-amber-300 w-16 justify-end">
+              <svg className="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.4 0 5.4 0 12h4z" />
+              </svg>
+              running
+            </span>
+          ) : (
+            <>
+              <span className="text-[10px] text-gray-500 w-10 text-right">{formatDuration(call.duration_ms)}</span>
+              <span className="text-[10px] text-gray-600 w-16 text-right">{formatTokens(call.tokens_in, call.tokens_out)}</span>
+              {hasCacheStats && (
+                <span
+                  className={`text-[10px] font-mono px-1 py-0.5 rounded border shrink-0 ${
+                    cacheRead === 0
+                      ? 'bg-rose-950/60 border-rose-800/60 text-rose-300'
+                      : cacheHitRate >= 0.6
+                        ? 'bg-cyan-950/60 border-cyan-800/60 text-cyan-300'
+                        : 'bg-amber-950/60 border-amber-800/60 text-amber-300'
+                  }`}
+                  title={`Prompt cache: ${cacheRead.toLocaleString()} hit (${(cacheHitRate * 100).toFixed(1)}%) · ${cacheMiss.toLocaleString()} miss (${(cacheMissRate * 100).toFixed(1)}%)${cacheWrite > 0 ? ` · ${cacheWrite.toLocaleString()} write` : ''}`}
+                >
+                  {cacheRead === 0 ? 'MISS' : `C:${Math.round(cacheHitRate * 100)}%`}
+                </span>
+              )}
+              {call.estimated_cost_usd > 0 && (
+                <span className="text-[10px] font-mono text-emerald-400/90 w-16 text-right">
+                  {formatCallCost(call.estimated_cost_usd)}
+                </span>
+              )}
+            </>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="shrink-0 p-1.5 rounded text-gray-500 hover:text-gray-200 hover:bg-white/10 transition-colors"
+          aria-label="Copy call as JSON"
+          title={copied ? 'Copied JSON' : 'Copy call as JSON'}
+        >
+          {copied ? (
+            <svg className="w-3.5 h-3.5 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
             </svg>
-            running
-          </span>
-        ) : (
-          <>
-            <span className="text-[10px] text-gray-500 w-10 text-right">{formatDuration(call.duration_ms)}</span>
-            <span className="text-[10px] text-gray-600 w-16 text-right">{formatTokens(call.tokens_in, call.tokens_out)}</span>
-            {hasCacheStats && (
-              <span
-                className={`text-[10px] font-mono px-1 py-0.5 rounded border shrink-0 ${
-                  cacheRead === 0
-                    ? 'bg-rose-950/60 border-rose-800/60 text-rose-300'
-                    : cacheHitRate >= 0.6
-                      ? 'bg-cyan-950/60 border-cyan-800/60 text-cyan-300'
-                      : 'bg-amber-950/60 border-amber-800/60 text-amber-300'
-                }`}
-                title={`Prompt cache: ${cacheRead.toLocaleString()} hit (${(cacheHitRate * 100).toFixed(1)}%) · ${cacheMiss.toLocaleString()} miss (${(cacheMissRate * 100).toFixed(1)}%)${cacheWrite > 0 ? ` · ${cacheWrite.toLocaleString()} write` : ''}`}
-              >
-                {cacheRead === 0 ? 'MISS' : `C:${Math.round(cacheHitRate * 100)}%`}
-              </span>
-            )}
-            {call.estimated_cost_usd > 0 && (
-              <span className="text-[10px] font-mono text-emerald-400/90 w-16 text-right">
-                {formatCallCost(call.estimated_cost_usd)}
-              </span>
-            )}
-          </>
-        )}
-        <svg className={`w-3 h-3 text-gray-500 transition-transform ${expanded ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-        </svg>
-      </button>
+          ) : (
+            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+            </svg>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={onToggle}
+          tabIndex={-1}
+          aria-hidden="true"
+          className="shrink-0 pl-1 pr-3 py-2 text-gray-500 hover:text-gray-300 transition-colors"
+        >
+          <svg className={`w-3 h-3 transition-transform ${expanded ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+          </svg>
+        </button>
+      </div>
 
       {/* Expanded detail */}
       {expanded && (
