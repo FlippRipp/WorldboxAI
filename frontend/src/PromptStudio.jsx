@@ -453,6 +453,8 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
   const [continueDirty, setContinueDirty] = useState(false);
   const [strictPostProcessing, setStrictPostProcessing] = useState(false);
   const [strictSaving, setStrictSaving] = useState(false);
+  const [foldUserInput, setFoldUserInput] = useState(false);
+  const [foldSaving, setFoldSaving] = useState(false);
   const importFileRef = useRef(null);
   const stImportRef = useRef(null);
   const addMenuRef = useRef(null);
@@ -493,10 +495,12 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
     try {
       const data = await api.getSettings('global');
       for (const items of Object.values(data?.settings || {})) {
-        const hit = (items || []).find((s) => s.key === 'prompt.strict_post_processing');
-        if (hit) {
-          setStrictPostProcessing(Boolean(hit.value ?? hit.default));
-          return;
+        for (const s of items || []) {
+          if (s.key === 'prompt.strict_post_processing') {
+            setStrictPostProcessing(Boolean(s.value ?? s.default));
+          } else if (s.key === 'prompt.fold_user_input_into_assistant') {
+            setFoldUserInput(Boolean(s.value ?? s.default));
+          }
         }
       }
     } catch { /* leave as-is */ }
@@ -518,6 +522,25 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
       setError(err.message || 'Failed to update Strict Prompt Post-Processing.');
     } finally {
       setStrictSaving(false);
+    }
+  };
+
+  const handleToggleFoldUserInput = async (nextVal) => {
+    const prev = foldUserInput;
+    setFoldUserInput(nextVal);
+    setFoldSaving(true);
+    setError('');
+    try {
+      await api.updateSettings({ 'prompt.fold_user_input_into_assistant': nextVal }, 'global');
+      if (!standalone && preview && onPreview) {
+        const updatedPreview = await onPreview(draft);
+        setPreview(updatedPreview);
+      }
+    } catch (err) {
+      setFoldUserInput(prev);
+      setError(err.message || 'Failed to update Append User Message to Last Output.');
+    } finally {
+      setFoldSaving(false);
     }
   };
 
@@ -945,24 +968,46 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
             </div>
 
             {(activeTab === 'pipeline' || activeTab === 'continue') && (
-              <div className="flex items-center justify-between gap-4 rounded-lg border border-gray-700 bg-gray-900/70 p-3">
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-gray-200">Strict Prompt Post-Processing</div>
-                  <p className="text-xs text-gray-500 mt-0.5">
-                    Normalize compiled prompts for strict models (Gemini Argon, Claude Opus 5.5): merge leading system blocks, convert inline/trailing system directives to user, skip assistant prefills, merge consecutive same-role turns, and guarantee the final message is user.
-                  </p>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-4 rounded-lg border border-gray-700 bg-gray-900/70 p-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-gray-200">Strict Prompt Post-Processing</div>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      Normalize compiled prompts for strict models (Gemini Argon, Claude Opus 5.5): merge leading system blocks, convert inline/trailing system directives to user, skip assistant prefills, merge consecutive same-role turns, and guarantee the final message is user.
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={strictPostProcessing}
+                      disabled={strictSaving}
+                      onChange={(e) => handleToggleStrictPostProcessing(e.target.checked)}
+                      className="sr-only peer"
+                      aria-label="Strict Prompt Post-Processing"
+                    />
+                    <div className="w-11 h-6 bg-gray-600 peer-focus:outline-none rounded-full peer peer-disabled:opacity-50 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-purple-600" />
+                  </label>
                 </div>
-                <label className="relative inline-flex items-center cursor-pointer shrink-0">
-                  <input
-                    type="checkbox"
-                    checked={strictPostProcessing}
-                    disabled={strictSaving}
-                    onChange={(e) => handleToggleStrictPostProcessing(e.target.checked)}
-                    className="sr-only peer"
-                    aria-label="Strict Prompt Post-Processing"
-                  />
-                  <div className="w-11 h-6 bg-gray-600 peer-focus:outline-none rounded-full peer peer-disabled:opacity-50 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-purple-600" />
-                </label>
+
+                <div className="flex items-center justify-between gap-4 rounded-lg border border-gray-700 bg-gray-900/70 p-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-gray-200">Append User Message to Last Output</div>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      For models with over-eager user-message filters: append the latest user message (labeled as a user message) to the end of the previous assistant output and send a neutral continuation cue as the final user turn. Leaves saved chat history untouched.
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={foldUserInput}
+                      disabled={foldSaving}
+                      onChange={(e) => handleToggleFoldUserInput(e.target.checked)}
+                      className="sr-only peer"
+                      aria-label="Append User Message to Last Output"
+                    />
+                    <div className="w-11 h-6 bg-gray-600 peer-focus:outline-none rounded-full peer peer-disabled:opacity-50 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-purple-600" />
+                  </label>
+                </div>
               </div>
             )}
 

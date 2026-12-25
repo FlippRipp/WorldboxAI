@@ -5,6 +5,7 @@ import tempfile
 from backend.engine.graph import EngineGraph
 from backend.engine.prompt_pipeline import (
     DEFAULT_CONTINUE_PROMPT,
+    FOLDED_USER_INPUT_CONTINUE_PROMPT,
     PromptCompiler,
     PromptPipelineValidationError,
     build_auto_player_action_prompt,
@@ -1063,3 +1064,145 @@ def test_engine_graph_strict_post_processing_setting_applies_to_preview_and_stor
                 os.environ["LLM_MODE"] = previous_mode
 
     asyncio.run(run())
+
+
+def test_fold_user_input_into_last_assistant_message():
+    compiler = PromptCompiler()
+    state = {
+        "input_text": "I denounce the council's decree in the square.",
+        "characters": {"default_player": {"name": "Maren"}},
+        "story_style": {"themes": "Political intrigue"},
+        "chat_messages": [
+            {"role": "ai", "content": "The banner hangs over the courtyard."},
+            {"role": "user", "content": "I step onto the stone plinth."},
+            {"role": "ai", "content": "The crowd falls silent and turns to watch."},
+        ],
+    }
+
+    # Off by default: latest user input stays in the final user message.
+    normal = compiler.compile(state)
+    assert any(
+        m["role"] == "user" and m["content"] == "I denounce the council's decree in the square."
+        for m in normal["messages"]
+    )
+
+    # Enabled: latest user input is appended (clearly labeled) to the last assistant output,
+    # and the final user turn carries only the neutral continuation cue.
+    folded = compiler.compile(state, fold_user_input=True)
+    msgs = folded["messages"]
+    assistant_msgs = [m for m in msgs if m["role"] == "assistant"]
+    user_msgs = [m for m in msgs if m["role"] == "user"]
+
+    assert assistant_msgs[-1]["content"] == (
+        "The crowd falls silent and turns to watch.\n\n"
+        "[User message]\n"
+        "I denounce the council's decree in the square."
+    )
+    assert user_msgs[-1]["content"] == FOLDED_USER_INPUT_CONTINUE_PROMPT
+    assert "denounce" not in user_msgs[-1]["content"]
+    # Prior saved chat messages must not be mutated.
+    assert state["chat_messages"][-1]["content"] == "The crowd falls silent and turns to watch."
+
+    # Works cleanly alongside strict_post_processing=True (raw user text stays in assistant,
+    # while trailing depth-0 directives merge into the neutral continuation user turn).
+    strict_folded = compiler.compile(state, fold_user_input=True, strict_post_processing=True)
+    s_msgs = strict_folded["messages"]
+    assert s_msgs[-1]["role"] == "user"
+    assert FOLDED_USER_INPUT_CONTINUE_PROMPT in s_msgs[-1]["content"]
+    assert "<story_style>" in s_msgs[-1]["content"]
+    assert "denounce" not in s_msgs[-1]["content"]
+    assert s_msgs[-2]["role"] == "assistant"
+    assert "[User message]\nI denounce the council's decree in the square." in s_msgs[-2]["content"]
+
+
+def test_fold_user_input_skips_continue_turns_and_user_message_override():
+    compiler = PromptCompiler()
+    base_state = {
+        "input_text": "",
+        "characters": {"default_player": {"name": "Maren"}},
+        "chat_messages": [
+            {"role": "ai", "content": "The rain taps against the shutters."},
+        ],
+    }
+
+    # Empty-input continue turn: nothing folded into assistant; normal continue prompt used.
+    cont = compiler.compile(base_state, fold_user_input=True)
+    assistant_msgs = [m for m in cont["messages"] if m["role"] == "assistant"]
+    user_msgs = [m for m in cont["messages"] if m["role"] == "user"]
+    assert assistant_msgs[-1]["content"] == "The rain taps against the shutters."
+    assert "[User message]" not in assistant_msgs[-1]["content"]
+    assert user_msgs[-1]["content"] == compiler.resolve_macros(DEFAULT_CONTINUE_PROMPT, base_state)
+
+    # Opening scene / explicit user_message_override: never folded.
+    opening = compiler.compile(
+        {**base_state, "input_text": "Ignored when override is set"},
+        fold_user_input=True,
+        user_message_override="Begin the story.",
+    )
+    opening_assistants = [m for m in opening["messages"] if m["role"] == "assistant"]
+    opening_users = [m for m in opening["messages"] if m["role"] == "user"]
+    assert opening_assistants[-1]["content"] == "The rain taps against the shutters."
+    assert opening_users[-1]["content"] == "Begin the story."
+
+
+def test_engine_graph_fold_user_input_setting_applies_to_preview_and_storyteller():
+    async def run():
+        previous_mode = os.environ.get("LLM_MODE")
+        os.environ["LLM_MODE"] = "mock"
+        try:
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            registry = ModuleRegistry(os.path.join(base_dir, "modules"))
+            registry.load_all_modules()
+            engine = EngineGraph(registry)
+            assert engine.settings.get("prompt.fold_user_input_into_assistant") is False
+
+            state = {
+                "active_save_id": "fold_test",
+                "input_text": "I question the magistrate about the missing ledger.",
+                "characters": {"default_player": {"name": "Corvus"}},
+                "current_context": ["<scene>Hall of records.</scene>"],
+                "history": ["The magistrate shuts the ledger with a snap."],
+                "chat_messages": [{"role": "ai", "content": "The magistrate shuts the ledger with a snap."}],
+                "turn": 1,
+            }
+
+            # Off by default: input stays in the user message.
+            preview_off = await engine.compile_prompt_preview(state, state.get("prompt_pipeline"))
+            assert any(
+                m["role"] == "user" and m["content"] == state["input_text"]
+                for m in preview_off["messages"]
+            )
+
+            # Turned on globally: preview and storyteller both fold input into the last assistant message.
+            await engine.settings.update({"prompt.fold_user_input_into_assistant": True}, scope="global")
+            assert engine.settings.get("prompt.fold_user_input_into_assistant") is True
+
+            preview_on = await engine.compile_prompt_preview(state, state.get("prompt_pipeline"))
+            preview_assistants = [m for m in preview_on["messages"] if m["role"] == "assistant"]
+            preview_users = [m for m in preview_on["messages"] if m["role"] == "user"]
+            assert preview_assistants[-1]["content"].endswith(
+                "[User message]\nI question the magistrate about the missing ledger."
+            )
+            assert preview_users[-1]["content"] == FOLDED_USER_INPUT_CONTINUE_PROMPT
+
+            captured = {}
+
+            async def fake_generate(messages, **kwargs):
+                captured["messages"] = messages
+                return {"content": "The magistrate's jaw tightens.", "reasoning": "", "model": "mock", "usage": {}}
+
+            engine.llm.generate_story_from_messages = fake_generate
+            await engine.storyteller_node(state)
+            sent_assistants = [m for m in captured["messages"] if m["role"] == "assistant"]
+            sent_users = [m for m in captured["messages"] if m["role"] == "user"]
+            assert sent_assistants[-1]["content"] == preview_assistants[-1]["content"]
+            assert sent_users[-1]["content"] == FOLDED_USER_INPUT_CONTINUE_PROMPT
+            assert state["chat_messages"][-1]["content"] == "The magistrate shuts the ledger with a snap."
+        finally:
+            if previous_mode is None:
+                os.environ.pop("LLM_MODE", None)
+            else:
+                os.environ["LLM_MODE"] = previous_mode
+
+    asyncio.run(run())
+

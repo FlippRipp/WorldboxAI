@@ -140,6 +140,8 @@ export default function ModelSettings({ onBack, embedded = false }) {
   const [connecting, setConnecting] = useState(false);
   const [strictPostProcessing, setStrictPostProcessing] = useState(false);
   const [strictSaving, setStrictSaving] = useState(false);
+  const [foldUserInput, setFoldUserInput] = useState(false);
+  const [foldSaving, setFoldSaving] = useState(false);
   const endpointRequests = useRef(new Map());
 
   const fetchUpstreamProviders = useCallback((model, refresh = false) => {
@@ -183,10 +185,12 @@ export default function ModelSettings({ onBack, embedded = false }) {
       .then((data) => {
         if (cancelled) return;
         for (const items of Object.values(data?.settings || {})) {
-          const hit = (items || []).find((s) => s.key === 'prompt.strict_post_processing');
-          if (hit) {
-            setStrictPostProcessing(Boolean(hit.value ?? hit.default));
-            return;
+          for (const s of items || []) {
+            if (s.key === 'prompt.strict_post_processing') {
+              setStrictPostProcessing(Boolean(s.value ?? s.default));
+            } else if (s.key === 'prompt.fold_user_input_into_assistant') {
+              setFoldUserInput(Boolean(s.value ?? s.default));
+            }
           }
         }
       })
@@ -203,6 +207,19 @@ export default function ModelSettings({ onBack, embedded = false }) {
           setStrictPostProcessing(prev);
         })
         .finally(() => setStrictSaving(false));
+      return nextVal;
+    });
+  }, []);
+
+  const handleToggleFoldUserInput = useCallback(async (_key, nextVal) => {
+    setFoldUserInput((prev) => {
+      setFoldSaving(true);
+      api.updateSettings({ 'prompt.fold_user_input_into_assistant': nextVal }, 'global')
+        .catch((e) => {
+          console.error('Failed to update Append User Message to Last Output:', e);
+          setFoldUserInput(prev);
+        })
+        .finally(() => setFoldSaving(false));
       return nextVal;
     });
   }, []);
@@ -383,6 +400,17 @@ export default function ModelSettings({ onBack, embedded = false }) {
             value={strictPostProcessing}
             onChange={handleToggleStrictPostProcessing}
             disabled={strictSaving}
+          />
+          <FieldInput
+            fieldKey="fold_user_input_into_assistant"
+            fdef={{
+              type: 'toggle',
+              label: 'Append User Message to Last Output',
+              description: 'For models with over-eager user-message filters: append the latest user message (labeled as a user message) to the end of the previous assistant output and send a neutral continuation cue as the final user turn. Leaves saved chat history untouched.',
+            }}
+            value={foldUserInput}
+            onChange={handleToggleFoldUserInput}
+            disabled={foldSaving}
           />
         </div>
 

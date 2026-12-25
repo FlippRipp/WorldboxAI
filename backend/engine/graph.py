@@ -170,10 +170,21 @@ class EngineGraph:
             description="Normalize compiled prompts for strict models (Gemini Argon, Claude Opus 5.5): merge top system blocks, convert inline/trailing system directives to user, skip assistant prefills, merge consecutive same-role turns, and guarantee the final message is user.",
             is_global=True,
         )
+        self.settings.register(
+            "prompt.fold_user_input_into_assistant", "toggle", False,
+            label="Append User Message to Last Output",
+            category="Prompt",
+            description="For models with over-eager user-message filters: append the latest user message (labeled as a user message) to the end of the previous assistant output and send a neutral continuation cue as the final user turn. Leaves saved chat history untouched.",
+            is_global=True,
+        )
 
     def _strict_post_processing_enabled(self) -> bool:
         settings = getattr(self, "settings", None)
         return bool(settings and settings.get("prompt.strict_post_processing"))
+
+    def _fold_user_input_enabled(self) -> bool:
+        settings = getattr(self, "settings", None)
+        return bool(settings and settings.get("prompt.fold_user_input_into_assistant"))
 
     def register_story_source(self, source_type: str, provider):
         """Register a story-source provider (e.g. the world module's world source).
@@ -1206,6 +1217,7 @@ class EngineGraph:
         )
 
         strict_pp = self._strict_post_processing_enabled()
+        fold_input = self._fold_user_input_enabled()
         if needs_rewrite and veto_retries < VETO_MAX_RETRIES:
             veto_reason = state.get("veto_reason", "Unknown validation failure")
             print(f"[Node: Storyteller] REWRITE attempt {veto_retries + 1}/{VETO_MAX_RETRIES}: {veto_reason[:100]}")
@@ -1214,12 +1226,14 @@ class EngineGraph:
                 module_blocks=module_prompt_blocks,
                 validation_veto=f"PREVIOUS RESPONSE REJECTED by module validation. REASON: {veto_reason}\n\nRewrite your narration. The rejected action must not appear in the new response.",
                 strict_post_processing=strict_pp,
+                fold_user_input=fold_input,
             )
         else:
             compiled_prompt = self.prompt_compiler.compile(
                 state,
                 module_blocks=module_prompt_blocks,
                 strict_post_processing=strict_pp,
+                fold_user_input=fold_input,
             )
 
         # Don't stream on veto rewrites — the first attempt already sent tokens to
@@ -1316,6 +1330,7 @@ class EngineGraph:
             pipeline=prompt_pipeline,
             module_blocks=module_prompt_blocks,
             strict_post_processing=self._strict_post_processing_enabled(),
+            fold_user_input=self._fold_user_input_enabled(),
         )
 
     async def _module_prompt_blocks(self, state: WorldState) -> list[dict]:

@@ -42,6 +42,14 @@ DEFAULT_CONTINUE_PROMPT = (
     "${player_name}'s own deliberate choices open.]"
 )
 
+# Sent as the final user message when `prompt.fold_user_input_into_assistant` is
+# enabled: the player's latest input is appended (clearly labeled) to the last
+# assistant output so over-eager user-message filters don't scan raw player text,
+# while this neutral cue tells the model to continue and resolve that action.
+FOLDED_USER_INPUT_CONTINUE_PROMPT = (
+    "Continue the story, resolving the player's action above."
+)
+
 # The editable story-style fields ({state key, prompt label}) and how they are
 # rendered — shared by the per-turn depth-0 injection and the intro prompt.
 STORY_STYLE_PROSE_FIELDS = [
@@ -476,6 +484,7 @@ class PromptCompiler:
         validation_veto: str | None = None,
         generation_type: str | None = None,
         strict_post_processing: bool | None = None,
+        fold_user_input: bool | None = None,
         *,
         opening_blocks: list[dict[str, Any]] | None = None,
         replace_storyteller_task: bool = False,
@@ -487,6 +496,11 @@ class PromptCompiler:
             bool(state.get("strict_post_processing", False))
             if strict_post_processing is None
             else bool(strict_post_processing)
+        )
+        fold_input = (
+            bool(state.get("fold_user_input_into_assistant", False))
+            if fold_user_input is None
+            else bool(fold_user_input)
         )
         blocks = self.normalize_pipeline(pipeline if pipeline is not None else state.get("prompt_pipeline"))
         generation_type = generation_type or "storytelling"
@@ -675,6 +689,14 @@ class PromptCompiler:
 
         if user_message_override is not None:
             messages.append({"role": "user", "content": user_message_override})
+        elif fold_input and (state.get("input_text") or "").strip():
+            self._fold_user_input_into_last_assistant(
+                messages,
+                (state.get("input_text") or "").strip(),
+                chat_start=chat_start,
+                history_len=len(history_messages),
+            )
+            messages.append({"role": "user", "content": FOLDED_USER_INPUT_CONTINUE_PROMPT})
         else:
             messages.append(self._current_input_message(state, macro_context=macro_context, macro_warnings=macro_warnings))
 
@@ -894,6 +916,39 @@ class PromptCompiler:
         if not rendered.strip():
             rendered = self.resolve_macros(DEFAULT_CONTINUE_PROMPT, state)
         return {"role": "user", "content": rendered}
+
+    @staticmethod
+    def _format_folded_user_input(input_text: str) -> str:
+        return f"[User message]\n{input_text}"
+
+    def _fold_user_input_into_last_assistant(
+        self,
+        messages: list[dict[str, str]],
+        input_text: str,
+        *,
+        chat_start: int,
+        history_len: int,
+    ) -> None:
+        """Append the latest player message (clearly labeled as a user message)
+        onto the last assistant output in chat history so the final user turn
+        carries only a neutral continuation cue."""
+        labeled = self._format_folded_user_input(input_text)
+        history_end = min(len(messages), chat_start + history_len)
+        for idx in range(history_end - 1, chat_start - 1, -1):
+            if messages[idx].get("role") == "assistant":
+                messages[idx] = {
+                    "role": "assistant",
+                    "content": f"{messages[idx]['content']}\n\n{labeled}",
+                }
+                return
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx].get("role") == "assistant":
+                messages[idx] = {
+                    "role": "assistant",
+                    "content": f"{messages[idx]['content']}\n\n{labeled}",
+                }
+                return
+        messages.append({"role": "assistant", "content": labeled})
 
     def _apply_strict_post_processing(
         self,
