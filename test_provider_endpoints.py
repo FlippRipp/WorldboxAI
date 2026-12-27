@@ -215,8 +215,9 @@ def test_nanogpt_endpoints_encode_canonical_id_and_sort_providers(tmp_path, monk
         "supportsProviderSelection": True,
         "providers": [
             {"provider": "togetherai", "name": "Together AI"},
-            {"provider": "novita", "name": "Novita AI"},
-            {"provider": "novita", "name": "Novita AI"},
+            {"provider": "google", "displayName": "Google Vertex"},
+            {"provider": "novita", "displayName": "Novita AI"},
+            {"provider": "novita", "displayName": "Novita AI"},
         ],
     }))
     manager = ProviderManager(str(tmp_path))
@@ -226,6 +227,7 @@ def test_nanogpt_endpoints_encode_canonical_id_and_sort_providers(tmp_path, monk
 
     assert result == {
         "providers": [
+            {"id": "google", "label": "Google Vertex"},
             {"id": "novita", "label": "Novita AI"},
             {"id": "togetherai", "label": "Together AI"},
         ],
@@ -265,14 +267,14 @@ def test_api_returns_nanogpt_endpoints_and_rejects_unsupported_provider(tmp_path
     import backend.api.server as server
 
     requests = mock_openrouter(monkeypatch, lambda _: httpx.Response(200, json={
-        "providers": [{"provider": "google-vertex", "name": "Google Vertex"}],
+        "providers": [{"provider": "google", "displayName": "Google Vertex"}],
     }))
     monkeypatch.setattr(server, "provider_manager", ProviderManager(str(tmp_path)))
     client = TestClient(server.app)
 
     response = client.get("/api/providers/nanogpt/endpoints", params={"model": "nano-gpt/google/gemini-4-argon"})
     assert response.status_code == 200
-    assert response.json() == {"providers": [{"id": "google-vertex", "label": "Google Vertex"}], "error": None}
+    assert response.json() == {"providers": [{"id": "google", "label": "Google Vertex"}], "error": None}
     assert str(requests[0].url) == "https://api.nano-gpt.com/api/models/google%2Fgemini-4-argon/providers"
 
     unsupported = client.get("/api/providers/gemini/endpoints", params={"model": "gemini/gemini-2.5-flash"})

@@ -396,7 +396,12 @@ class ProviderManager:
                 if not isinstance(entry, dict):
                     raise ValueError("NanoGPT returned an invalid provider entry.")
                 pid = entry.get("provider") or entry.get("id") or entry.get("tag")
-                name = entry.get("name") or entry.get("provider_name") or pid
+                name = (
+                    entry.get("displayName")
+                    or entry.get("name")
+                    or entry.get("provider_name")
+                    or pid
+                )
                 if not isinstance(pid, str) or not pid.strip() or not isinstance(name, str) or not name.strip():
                     raise ValueError("NanoGPT returned a provider without an id or name.")
                 pid = pid.strip()
