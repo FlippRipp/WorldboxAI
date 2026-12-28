@@ -347,6 +347,25 @@ def _inject_module_services(mod_id: str, mod_data: dict):
             logger.warning("Module %s set_services failed: %s", mod_id, _exc)
 
 
+def _pack_save_after_summary_update(save_id: str, _created_count: int = 1):
+    """Repack the active save's .wbx archive when background story compaction
+    writes new rows to memories.db (skipped while a turn is mid-flight, since
+    save_completed_turn will pack it once the turn lands)."""
+    if not save_id or session_manager.active_save_id != save_id:
+        return
+    if chat_hub.turn_running():
+        return
+    from backend.engine import director_shared as _director_shared
+    with _director_shared._ARCHIVE_PATCH_LOCK:
+        try:
+            session_manager.save_manager._pack_save(save_id)
+        except OSError as _exc:
+            logger.warning("Failed to repack save %s after summary compaction: %s", save_id, _exc)
+
+
+engine.summarizer.set_on_persisted(_pack_save_after_summary_update)
+
+
 # Modules whose HTTP endpoints (router, assets, widgets) are already mounted on
 # the app. FastAPI can add routes at runtime but not remove them, so mounting
 # must be idempotent: a module disabled and re-enabled in one server lifetime
@@ -1142,6 +1161,107 @@ async def update_memory(memory_id: str, request: MemoryUpdateRequest):
     return {"memory": memory}
 
 
+class StorySummaryUpdateRequest(BaseModel):
+    title: Optional[str] = None
+    summary: Optional[str] = None
+
+
+def _summary_payload() -> dict:
+    cfg = engine.summarizer._read_config()
+    if engine.memory is None:
+        return {
+            "summaries": [],
+            "active_summaries": [],
+            "covered_through_turn": None,
+            "enabled": cfg["enabled"],
+            "in_flight": engine.summarizer.in_flight(),
+            "config": {
+                "keep_recent_turns": cfg["keep_recent"],
+                "chapter_size": cfg["chapter_size"],
+                "chapters_per_act": cfg["chapters_per_act"],
+                "acts_per_arc": cfg["acts_per_arc"],
+            },
+            "turn": session_manager.state.get("turn", 0),
+        }
+    return {
+        "summaries": engine.memory.list_story_summaries(include_archived=True),
+        "active_summaries": engine.memory.get_active_story_summaries(),
+        "covered_through_turn": engine.memory.get_last_summarized_turn(),
+        "enabled": cfg["enabled"],
+        "in_flight": engine.summarizer.in_flight(),
+        "config": {
+            "keep_recent_turns": cfg["keep_recent"],
+            "chapter_size": cfg["chapter_size"],
+            "chapters_per_act": cfg["chapters_per_act"],
+            "acts_per_arc": cfg["acts_per_arc"],
+        },
+        "turn": session_manager.state.get("turn", 0),
+    }
+
+
+@app.get("/api/session/summaries")
+async def get_story_summaries():
+    if not await _ensure_browsing_memory():
+        return _summary_payload()
+    return _summary_payload()
+
+
+@app.post("/api/session/summaries/compact")
+async def compact_story_summaries():
+    if not await _ensure_browsing_memory():
+        raise HTTPException(status_code=503, detail="No active story loaded.")
+    created = await engine.summarizer.compact_state(
+        session_manager.state, ignore_enabled=True
+    )
+    if created and session_manager.active_save_id:
+        _pack_save_after_summary_update(session_manager.active_save_id, len(created))
+    payload = _summary_payload()
+    payload["created"] = created
+    return payload
+
+
+@app.put("/api/session/summaries/{summary_id}")
+async def update_story_summary(summary_id: str, request: StorySummaryUpdateRequest):
+    if not await _ensure_browsing_memory():
+        raise HTTPException(status_code=503, detail="Memory system not initialized.")
+    if request.summary is not None and not request.summary.strip():
+        raise HTTPException(status_code=400, detail="Summary text cannot be empty.")
+    updated = engine.memory.update_story_summary(
+        summary_id,
+        summary=request.summary,
+        title=request.title,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Story summary {summary_id} not found.")
+    if session_manager.active_save_id:
+        _pack_save_after_summary_update(session_manager.active_save_id, 1)
+    return {"summary": updated}
+
+
+@app.post("/api/session/summaries/{summary_id}/regenerate")
+async def regenerate_story_summary(summary_id: str):
+    if not await _ensure_browsing_memory():
+        raise HTTPException(status_code=503, detail="Memory system not initialized.")
+    updated = await engine.summarizer.regenerate_summary(summary_id, session_manager.state)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Story summary {summary_id} not found or has no source material.")
+    if session_manager.active_save_id:
+        _pack_save_after_summary_update(session_manager.active_save_id, 1)
+    return {"summary": updated}
+
+
+@app.delete("/api/session/summaries/{summary_id}")
+async def delete_story_summary(summary_id: str):
+    if not await _ensure_browsing_memory():
+        raise HTTPException(status_code=503, detail="Memory system not initialized.")
+    deleted = engine.memory.delete_story_summary(summary_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Story summary {summary_id} not found.")
+    if session_manager.active_save_id:
+        _pack_save_after_summary_update(session_manager.active_save_id, 1)
+    return {"deleted": summary_id}
+
+
 @app.get("/api/session/world-entries")
 async def get_world_entries():
     if not await _ensure_browsing_memory() or not engine.memory.has_world_index():
@@ -1237,7 +1357,7 @@ async def rag_debug_query(request: RagDebugRequest):
         "query": query,
         "world_query": world_query,
         "turn": turn,
-        "rag_limit": engine.settings.get("memory.rag_limit"),
+        "rag_limit": engine.settings.get("memory.rag_limit") or 0,
         "world_rag_limit": engine.settings.get("world.rag_limit"),
         "memories": memories,
         "world_entries": world_entries,

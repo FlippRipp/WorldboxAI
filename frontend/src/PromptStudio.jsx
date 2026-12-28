@@ -4,13 +4,13 @@ import { appendImportedBlocks } from './lib/promptImport';
 import { useBackTrap } from './hooks/useBackNavigation';
 import STImportReport from './components/STImportReport';
 
-const BLOCK_TYPES = ['static_text', 'engine_context', 'world_context', 'character_context', 'module_prompt', 'chat_history'];
+const BLOCK_TYPES = ['static_text', 'engine_context', 'world_context', 'character_context', 'story_summary', 'module_prompt', 'chat_history'];
 const ROLES = ['system', 'user', 'assistant'];
 const PLACEMENTS = ['system_relative', 'chat_injection'];
 const CATEGORIES = ['system_prompt', 'post_history', 'narrator', 'world_context', 'character', 'utility', 'other'];
 const GENERATION_TYPES = ['storytelling', 'world_building', 'character_creation', 'narration', 'combat', 'memory', 'validation', 'normal', 'continue', 'regenerate', 'swipe', 'quiet', 'impersonate'];
 
-const DEFAULT_BLOCK_IDS = ['core_narrator_rules', 'world_rules_context', 'player_character_context', 'engine_context', 'storyteller_task', 'chat_history'];
+const DEFAULT_BLOCK_IDS = ['core_narrator_rules', 'world_rules_context', 'player_character_context', 'engine_context', 'storyteller_task', 'story_summary', 'chat_history'];
 
 const CATEGORY_LABELS = {
   system_prompt: 'System Prompt',
@@ -45,12 +45,13 @@ function getBlockDescription(block) {
     case 'engine_context': return 'Auto-generated game state context';
     case 'world_context': return 'World rules & lore from data';
     case 'character_context': return 'Player character identity';
+    case 'story_summary': return 'Hierarchical Chapter / Act / Arc summaries of earlier turns';
     case 'static_text': return (block.config?.text || '').substring(0, 80) + ((block.config?.text || '').length > 80 ? '...' : '') || 'Static prompt text';
     case 'module_prompt': return 'Module-managed prompt block';
     case 'chat_history': {
       const turns = block.config?.max_turns;
       return turns == null
-        ? 'Story chat transcript — all turns'
+        ? 'Story chat transcript — uncovered recent turns (or all turns)'
         : `Story chat transcript — last ${turns} turn${turns === 1 ? '' : 's'}`;
     }
     default: return '';
@@ -734,6 +735,16 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
     setShowAddMenu(false);
   };
 
+  const addStorySummaryBlock = () => {
+    const nextNumber = draft.length + 1;
+    setDraft((prev) => [
+      ...prev,
+      { id: `story_summary_${nextNumber}`, type: 'story_summary', source: 'user', enabled: true, role_type: 'system', placement: 'system_relative', depth: null, display_name: 'Story Summary', category: 'utility', generation_types: null, config: {} },
+    ]);
+    setHasUnsavedChanges(true);
+    setShowAddMenu(false);
+  };
+
   const insertTemplate = async (templateId) => {
     try {
       const data = await api.templateToBlock(templateId);
@@ -1117,6 +1128,7 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
                           <button onClick={addStaticBlock} className="block w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 transition-colors">Static Text Block</button>
                           <button onClick={addEngineContextBlock} className="block w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 transition-colors">Engine Context Block</button>
                           <button onClick={addWorldContextBlock} className="block w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 transition-colors">World Context Block</button>
+                          <button onClick={addStorySummaryBlock} className="block w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 transition-colors">Story Summary Block</button>
                           {missingDefaults.length > 0 && (
                             <>
                               <div className="px-3 py-1.5 text-[10px] text-gray-500 uppercase tracking-wide border-t border-gray-700 mt-1">Restore Core Blocks</div>

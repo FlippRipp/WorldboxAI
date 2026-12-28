@@ -9,11 +9,32 @@ import EditEntryModal, {
 
 const TABS = [
   { id: 'active', label: 'Active' },
-  { id: 'memories', label: 'Memories' },
+  { id: 'summaries', label: 'Summaries' },
   { id: 'world', label: 'World' },
   { id: 'lorebooks', label: 'Lorebooks' },
+  { id: 'memories', label: 'NPC Notes' },
   { id: 'rag_debug', label: 'RAG Debug' },
 ];
+
+const SUMMARY_TIER_COLORS = {
+  arc: 'bg-amber-900/40 text-amber-300 border-amber-700/60',
+  act: 'bg-sky-900/40 text-sky-300 border-sky-700/60',
+  chapter: 'bg-purple-900/40 text-purple-300 border-purple-700/60',
+};
+
+const SUMMARY_TIER_LABELS = {
+  arc: 'Arc',
+  act: 'Act',
+  chapter: 'Chapter',
+};
+
+function formatSummarySpan(startTurn, endTurn) {
+  if (startTurn === endTurn) {
+    return startTurn === 0 ? 'Opening Scene' : `Turn ${startTurn}`;
+  }
+  if (startTurn === 0) return `Opening–Turn ${endTurn}`;
+  return `Turns ${startTurn}–${endTurn}`;
+}
 
 // Badge colors per world-entry source type; unknown types fall back to gray.
 const TYPE_COLORS = {
@@ -34,6 +55,17 @@ export default function MemoryBrowser({ isOpen, onClose, saveId }) {
   const [tab, setTab] = useState('active');
   const [search, setSearch] = useState('');
 
+  const [summaries, setSummaries] = useState([]);
+  const [activeSummaries, setActiveSummaries] = useState([]);
+  const [summaryMeta, setSummaryMeta] = useState({
+    covered_through_turn: null,
+    enabled: true,
+    in_flight: false,
+    config: { keep_recent_turns: 4, chapter_size: 4, chapters_per_act: 4, acts_per_arc: 4 },
+  });
+  const [compacting, setCompacting] = useState(false);
+  const [regeneratingId, setRegeneratingId] = useState(null);
+
   const [memories, setMemories] = useState([]);
   const [activeIds, setActiveIds] = useState([]);
   const [contextQuery, setContextQuery] = useState('');
@@ -45,26 +77,54 @@ export default function MemoryBrowser({ isOpen, onClose, saveId }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [deleteId, setDeleteId] = useState(null);
+  const [deleteSummaryId, setDeleteSummaryId] = useState(null);
   const [editing, setEditing] = useState(null); // {title, fields, initialValues, onSave}
 
   useBackTrap(editing != null, () => setEditing(null));
   useBackTrap(deleteId != null, () => setDeleteId(null));
+  useBackTrap(deleteSummaryId != null, () => setDeleteSummaryId(null));
+
+  const applySummaryPayload = (sum) => {
+    if (!sum) return;
+    setSummaries(sum.summaries || []);
+    setActiveSummaries(sum.active_summaries || []);
+    setSummaryMeta({
+      covered_through_turn: sum.covered_through_turn ?? null,
+      enabled: sum.enabled ?? true,
+      in_flight: !!sum.in_flight,
+      config: sum.config || { keep_recent_turns: 4, chapter_size: 4, chapters_per_act: 4, acts_per_arc: 4 },
+    });
+  };
 
   const fetchAll = () => {
     setLoading(true);
     setError('');
-    Promise.all([api.getMemories(), api.getWorldEntries()])
-      .then(([mem, world]) => {
+    Promise.all([
+      api.getStorySummaries().catch(() => null),
+      api.getMemories(),
+      api.getWorldEntries(),
+    ])
+      .then(([sum, mem, world]) => {
+        applySummaryPayload(sum);
         setMemories(mem.memories || []);
         setActiveIds(mem.active_ids || []);
         setContextQuery(mem.context_query || world.context_query || '');
         setWorldEntries(world.entries || []);
         setWorldActiveIds(world.active_ids || []);
         setStickyMap(world.sticky_source_ids || {});
-        setTurnNo(world.turn || 0);
+        setTurnNo(sum?.turn ?? world.turn ?? 0);
       })
       .catch(e => setError(e.message))
       .finally(() => setLoading(false));
+  };
+
+  const refetchSummaries = async () => {
+    try {
+      const sum = await api.getStorySummaries();
+      applySummaryPayload(sum);
+    } catch (e) {
+      setError(e.message);
+    }
   };
 
   useEffect(() => {
@@ -92,6 +152,59 @@ export default function MemoryBrowser({ isOpen, onClose, saveId }) {
       setError(e.message);
     }
   };
+
+  const handleDeleteSummary = async (id) => {
+    try {
+      await api.deleteStorySummary(id);
+      setDeleteSummaryId(null);
+      await refetchSummaries();
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
+  const handleCompactNow = async () => {
+    setCompacting(true);
+    setError('');
+    try {
+      const res = await api.compactStorySummaries();
+      applySummaryPayload(res);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setCompacting(false);
+    }
+  };
+
+  const handleRegenerateSummary = async (item) => {
+    setRegeneratingId(item.id);
+    setError('');
+    try {
+      await api.regenerateStorySummary(item.id);
+      await refetchSummaries();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setRegeneratingId(null);
+    }
+  };
+
+  const editSummary = (item) => setEditing({
+    title: `Edit ${SUMMARY_TIER_LABELS[item.tier] || 'Summary'} ${item.seq}`,
+    fields: [
+      { key: 'title', label: 'Title', type: 'text' },
+      { key: 'summary', label: 'Summary text', type: 'textarea', rows: 6 },
+    ],
+    initialValues: {
+      title: item.title || '',
+      summary: item.summary || '',
+    },
+    onSave: async (values, changed) => {
+      if (Object.keys(changed).length === 0) return;
+      await api.updateStorySummary(item.id, changed);
+      await refetchSummaries();
+    },
+  });
 
   const editMemory = (memory) => setEditing({
     title: 'Edit Memory',
@@ -130,6 +243,7 @@ export default function MemoryBrowser({ isOpen, onClose, saveId }) {
   if (!isOpen) return null;
 
   const counts = {
+    summaries: activeSummaries.length,
     memories: memories.length,
     world: worldEntries.filter(e => e.source_type !== 'lorebook').length,
     lorebooks: worldEntries.filter(e => e.source_type === 'lorebook').length,
@@ -142,7 +256,7 @@ export default function MemoryBrowser({ isOpen, onClose, saveId }) {
           <div className="min-w-0">
             <h2 className="text-lg sm:text-xl font-bold text-gray-100">Memory Browser</h2>
             <p className="text-xs text-gray-500 mt-0.5 truncate">
-              {counts.memories} memories · {counts.world} world entries · {counts.lorebooks} lorebook entries
+              {counts.summaries} active summaries · {counts.world} world entries · {counts.lorebooks} lorebook entries
             </p>
           </div>
           <button onClick={onClose} className="min-h-11 min-w-11 flex items-center justify-center text-gray-400 hover:text-white text-2xl leading-none shrink-0" aria-label="Close">&times;</button>
@@ -191,6 +305,8 @@ export default function MemoryBrowser({ isOpen, onClose, saveId }) {
 
           {!loading && tab === 'active' && (
             <ActiveTab
+              activeSummaries={summaryMeta.enabled ? activeSummaries : []}
+              summaryMeta={summaryMeta}
               memories={memories}
               activeIds={activeIds}
               worldEntries={worldEntries}
@@ -199,9 +315,28 @@ export default function MemoryBrowser({ isOpen, onClose, saveId }) {
               stickyMap={stickyMap}
               turn={turnNo}
               search={search}
+              onEditSummary={editSummary}
+              onRegenerateSummary={handleRegenerateSummary}
+              onDeleteSummary={setDeleteSummaryId}
+              regeneratingId={regeneratingId}
               onDeleteMemory={setDeleteId}
               onEditMemory={editMemory}
               onEditWorldEntry={editWorldEntry}
+            />
+          )}
+          {!loading && tab === 'summaries' && (
+            <SummariesTab
+              summaries={summaries}
+              activeSummaries={activeSummaries}
+              summaryMeta={summaryMeta}
+              turn={turnNo}
+              search={search}
+              compacting={compacting}
+              regeneratingId={regeneratingId}
+              onCompactNow={handleCompactNow}
+              onEdit={editSummary}
+              onRegenerate={handleRegenerateSummary}
+              onDelete={setDeleteSummaryId}
             />
           )}
           {!loading && tab === 'memories' && (
@@ -245,6 +380,12 @@ export default function MemoryBrowser({ isOpen, onClose, saveId }) {
           onCancel={() => setDeleteId(null)}
         />
       )}
+      {deleteSummaryId && (
+        <DeleteConfirm
+          onConfirm={() => handleDeleteSummary(deleteSummaryId)}
+          onCancel={() => setDeleteSummaryId(null)}
+        />
+      )}
       {editing && (
         <EditEntryModal
           {...editing}
@@ -258,11 +399,12 @@ export default function MemoryBrowser({ isOpen, onClose, saveId }) {
 
 // ── Active tab ───────────────────────────────────────────────────────────────
 // Everything currently injected into the storyteller's context, combined in
-// one place: entries retrieved last turn, sticky lorebook entries still in
-// their active window, and constant (always-on) lore.
+// one place: active hierarchical story summaries, world/lorebook entries
+// retrieved last turn, sticky lorebook entries, and constant lore.
 
-function ActiveTab({ memories, activeIds, worldEntries, worldActiveIds, contextQuery,
-                     stickyMap, turn, search, onDeleteMemory, onEditMemory, onEditWorldEntry }) {
+function ActiveTab({ activeSummaries, summaryMeta, memories, activeIds, worldEntries, worldActiveIds, contextQuery,
+                     stickyMap, turn, search, onEditSummary, onRegenerateSummary, onDeleteSummary, regeneratingId,
+                     onDeleteMemory, onEditMemory, onEditWorldEntry }) {
   const q = search.trim().toLowerCase();
   const matches = (...texts) => !q || texts.some(t => (t || '').toLowerCase().includes(q));
 
@@ -273,6 +415,8 @@ function ActiveTab({ memories, activeIds, worldEntries, worldActiveIds, contextQ
     return typeof expires === 'number' ? Math.max(0, expires - turn + 1) : 0;
   };
 
+  const filteredSummaries = (activeSummaries || []).filter(s =>
+    matches(s.title, s.summary, s.tier));
   const activeWorld = worldEntries.filter(e =>
     worldActiveIds.includes(e.id) && matches(e.text, e.source_id));
   const activeMemories = memories.filter(m =>
@@ -280,20 +424,46 @@ function ActiveTab({ memories, activeIds, worldEntries, worldActiveIds, contextQ
   const constants = worldEntries.filter(e =>
     e.source_type === 'lorebook' && e.constant && matches(e.text, e.source_id));
 
-  const total = activeWorld.length + activeMemories.length + constants.length;
+  const total = filteredSummaries.length + activeWorld.length + activeMemories.length + constants.length;
 
   return (
     <div>
       <p className="text-xs text-gray-500 mb-3">
-        Everything currently injected into the storyteller's context: entries retrieved last turn,
-        sticky lorebook entries still in their active window, and constant lore that is always included.
+        Everything currently injected into the storyteller's context: active story summaries
+        (Arcs → Acts → Chapters), retrieved world/lore entries, sticky lorebook entries, and constant lore.
       </p>
 
       {total === 0 && (
         <div className="text-center text-gray-500 py-12">
           <div className="text-4xl mb-3">&#10024;</div>
           <p>Nothing active{q ? ' matches the search' : ' yet'}.</p>
-          {!q && <p className="text-sm mt-1">Play a turn and the retrieved context will show up here.</p>}
+          {!q && <p className="text-sm mt-1">Play a few turns and active summaries or retrieved world context will show up here.</p>}
+        </div>
+      )}
+
+      {filteredSummaries.length > 0 && (
+        <div className="mb-4">
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <div className="text-xs text-gray-500 font-semibold uppercase tracking-wide">
+              Story Summary (Injected Before Live Chat)
+            </div>
+            {summaryMeta?.covered_through_turn != null && (
+              <span className="text-[11px] text-purple-300 font-mono">
+                Summarized through Turn {summaryMeta.covered_through_turn} · Live from Turn {summaryMeta.covered_through_turn + 1}
+              </span>
+            )}
+          </div>
+          {filteredSummaries.map(s => (
+            <SummaryCard
+              key={s.id}
+              item={s}
+              isActive
+              regenerating={regeneratingId === s.id}
+              onEdit={onEditSummary}
+              onRegenerate={onRegenerateSummary}
+              onDelete={onDeleteSummary}
+            />
+          ))}
         </div>
       )}
 
@@ -318,7 +488,7 @@ function ActiveTab({ memories, activeIds, worldEntries, worldActiveIds, contextQ
 
       {activeMemories.length > 0 && (
         <div className="mb-4">
-          <div className="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">Memories</div>
+          <div className="text-xs text-gray-500 font-semibold uppercase tracking-wide mb-2">NPC Notes</div>
           {activeMemories.map(m => (
             <MemoryCard key={m.id} memory={m} isActive onDelete={onDeleteMemory} onEdit={onEditMemory} />
           ))}
@@ -333,6 +503,181 @@ function ActiveTab({ memories, activeIds, worldEntries, worldActiveIds, contextQ
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+// ── Summaries tab (Arc -> Act -> Chapter pyramid) ────────────────────────────
+
+function SummariesTab({ summaries, activeSummaries, summaryMeta, turn, search,
+                        compacting, regeneratingId, onCompactNow, onEdit, onRegenerate, onDelete }) {
+  const q = search.trim().toLowerCase();
+  const childrenByParent = useMemo(() => {
+    const map = {};
+    for (const s of summaries || []) {
+      if (s.compacted_into) {
+        if (!map[s.compacted_into]) map[s.compacted_into] = [];
+        map[s.compacted_into].push(s);
+      }
+    }
+    for (const key of Object.keys(map)) {
+      map[key].sort((a, b) => (a.start_turn - b.start_turn) || (a.seq - b.seq));
+    }
+    return map;
+  }, [summaries]);
+
+  const visibleActive = useMemo(() => {
+    if (!q) return activeSummaries || [];
+    const matchesItem = (item) =>
+      (item.title || '').toLowerCase().includes(q) ||
+      (item.summary || '').toLowerCase().includes(q) ||
+      (item.tier || '').toLowerCase().includes(q);
+    const hasMatchingDescendant = (id) => {
+      const kids = childrenByParent[id] || [];
+      return kids.some(k => matchesItem(k) || hasMatchingDescendant(k.id));
+    };
+    return (activeSummaries || []).filter(s => matchesItem(s) || hasMatchingDescendant(s.id));
+  }, [activeSummaries, childrenByParent, q]);
+
+  const cfg = summaryMeta?.config || {};
+  const covered = summaryMeta?.covered_through_turn;
+
+  return (
+    <div>
+      <div className="bg-gray-900/70 border border-gray-700 rounded p-3 mb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="text-xs text-gray-400 space-y-0.5">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="font-medium text-gray-200">
+              {covered != null ? `Summarized through Turn ${covered}` : 'No turns summarized yet'}
+            </span>
+            <span className="text-gray-500">· Current Turn {turn}</span>
+            {!summaryMeta?.enabled && (
+              <span className="px-1.5 py-0.5 rounded bg-gray-800 border border-gray-700 text-gray-400">Disabled</span>
+            )}
+            {(summaryMeta?.in_flight || compacting) && (
+              <span className="px-1.5 py-0.5 rounded bg-purple-900/50 border border-purple-700/60 text-purple-300">
+                Compacting…
+              </span>
+            )}
+          </div>
+          <div className="text-[11px] text-gray-500">
+            Keep {cfg.keep_recent_turns ?? 4} recent turns live · {cfg.chapter_size ?? 4} turns/Chapter · {cfg.chapters_per_act ?? 4} Chapters/Act · {cfg.acts_per_arc ?? 4} Acts/Arc
+          </div>
+        </div>
+        <button
+          onClick={onCompactNow}
+          disabled={compacting}
+          className="px-3 py-1.5 rounded bg-purple-700 hover:bg-purple-600 disabled:opacity-50 text-white text-xs font-medium shrink-0 transition-colors"
+        >
+          {compacting ? 'Compacting…' : 'Compact Now'}
+        </button>
+      </div>
+
+      {visibleActive.length === 0 && (
+        <div className="text-center text-gray-500 py-12">
+          <div className="text-4xl mb-3">&#128214;</div>
+          <p>{(activeSummaries || []).length > 0 ? 'No summaries match the search.' : 'No story summaries yet.'}</p>
+          {(activeSummaries || []).length === 0 && (
+            <p className="text-sm mt-1">
+              Once enough turns age past your recent-turns buffer ({cfg.keep_recent_turns ?? 4} live + {cfg.chapter_size ?? 4} per chapter),
+              older turns compact automatically in the background into Chapters, Acts, and Arcs.
+            </p>
+          )}
+        </div>
+      )}
+
+      {visibleActive.map(item => (
+        <SummaryCard
+          key={item.id}
+          item={item}
+          isActive
+          childrenByParent={childrenByParent}
+          regeneratingId={regeneratingId}
+          regenerating={regeneratingId === item.id}
+          onEdit={onEdit}
+          onRegenerate={onRegenerate}
+          onDelete={onDelete}
+        />
+      ))}
+    </div>
+  );
+}
+
+function SummaryCard({ item, isActive = false, depth = 0, childrenByParent = {},
+                       regeneratingId = null, regenerating = false, onEdit, onRegenerate, onDelete }) {
+  const [showChildren, setShowChildren] = useState(false);
+  const children = childrenByParent[item.id] || [];
+  const tierColor = SUMMARY_TIER_COLORS[item.tier] || 'bg-gray-800 text-gray-300 border-gray-600';
+  const tierLabel = SUMMARY_TIER_LABELS[item.tier] || item.tier;
+  const childLabel = item.tier === 'arc' ? 'act' : 'chapter';
+
+  return (
+    <div className={`${depth > 0 ? 'ml-4 mt-2 border-l-2 border-gray-700 pl-3' : 'mb-2.5'}`}>
+      <div className={`bg-gray-900/60 rounded border p-3 transition-colors ${isActive && depth === 0 ? ACTIVE_CARD : 'border-gray-700 hover:border-gray-600'}`}>
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap mb-1.5">
+              <span className={`text-[11px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded border ${tierColor}`}>
+                {tierLabel} {item.seq}
+              </span>
+              {item.title && (
+                <span className="text-sm font-medium text-gray-100">{item.title}</span>
+              )}
+              <span className="text-xs text-gray-500 font-mono">
+                {formatSummarySpan(item.start_turn, item.end_turn)}
+              </span>
+              {depth > 0 && (
+                <span className="text-[10px] text-gray-500 uppercase tracking-wide">Archived</span>
+              )}
+            </div>
+            <p className="text-sm text-gray-200 leading-relaxed whitespace-pre-wrap">{item.summary}</p>
+
+            {children.length > 0 && (
+              <button
+                onClick={() => setShowChildren(v => !v)}
+                className="mt-2 text-xs text-purple-400 hover:text-purple-300"
+              >
+                {showChildren ? '▾ Hide' : '▸ Show'} {children.length} {childLabel}{children.length === 1 ? '' : 's'} inside
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <EditButton onClick={() => onEdit(item)} label={`Edit ${tierLabel} ${item.seq}`} />
+            <button
+              onClick={() => onRegenerate(item)}
+              disabled={regenerating}
+              className="text-gray-500 hover:text-purple-300 disabled:opacity-40 text-xs px-1.5 py-0.5 rounded border border-gray-700 hover:border-purple-600"
+              title="Regenerate summary from source turns/children"
+              aria-label={`Regenerate ${tierLabel} ${item.seq}`}
+            >
+              {regenerating ? '…' : '↻'}
+            </button>
+            <button
+              onClick={() => onDelete(item.id)}
+              className="text-gray-600 hover:text-red-400 text-sm px-1"
+              title={children.length > 0 ? 'Delete and restore child summaries' : 'Delete summary'}
+              aria-label={`Delete ${tierLabel} ${item.seq}`}
+            >
+              &#128465;
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {showChildren && children.map(child => (
+        <SummaryCard
+          key={child.id}
+          item={child}
+          depth={depth + 1}
+          childrenByParent={childrenByParent}
+          regeneratingId={regeneratingId}
+          regenerating={regeneratingId === child.id}
+          onEdit={onEdit}
+          onRegenerate={onRegenerate}
+          onDelete={onDelete}
+        />
+      ))}
     </div>
   );
 }

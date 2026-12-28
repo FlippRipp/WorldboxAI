@@ -16,9 +16,18 @@ from backend.engine.narrative_voice import (
     resolve_narrative_voice,
     tense_short_label,
 )
+from backend.engine.story_summarizer import render_story_summaries, segment_chat_turns
 
 
-ALLOWED_BLOCK_TYPES = {"static_text", "engine_context", "module_prompt", "world_context", "character_context", "chat_history"}
+ALLOWED_BLOCK_TYPES = {
+    "static_text",
+    "engine_context",
+    "module_prompt",
+    "world_context",
+    "character_context",
+    "story_summary",
+    "chat_history",
+}
 ALLOWED_PLACEMENTS = {"system_relative", "chat_injection"}
 ALLOWED_ROLES = {"system", "user", "assistant"}
 ALLOWED_CATEGORIES = {"system_prompt", "post_history", "narrator", "world_context", "character", "utility", "other"}
@@ -298,6 +307,19 @@ def default_prompt_pipeline() -> list[dict[str, Any]]:
             },
         },
         {
+            "id": "story_summary",
+            "type": "story_summary",
+            "source": "engine",
+            "enabled": True,
+            "role_type": "system",
+            "placement": "system_relative",
+            "depth": None,
+            "display_name": "Story Summary",
+            "category": "utility",
+            "generation_types": None,
+            "config": {},
+        },
+        {
             "id": "chat_history",
             "type": "chat_history",
             "source": "engine",
@@ -309,8 +331,8 @@ def default_prompt_pipeline() -> list[dict[str, Any]]:
             "category": "utility",
             "generation_types": None,
             "config": {
-                # None = the full transcript; N = only the last N player turns
-                # (each with the replies that follow it).
+                # None = the full transcript (or turns after the last active
+                # story summary); N = only the last N player turns.
                 "max_turns": None,
             },
         },
@@ -591,8 +613,12 @@ class PromptCompiler:
         trace = []
         history_block = None
         has_history_block = False
+        has_summary_block = False
+        summary_rendered = False
 
         for block in blocks:
+            if block["type"] == "story_summary":
+                has_summary_block = True
             is_history = block["type"] == "chat_history"
             if is_history:
                 if has_history_block:
@@ -657,6 +683,9 @@ class PromptCompiler:
                 trace.append(self._trace(block, skipped=True, reason="empty"))
                 continue
 
+            if block["type"] == "story_summary":
+                summary_rendered = True
+
             message = {"role": block["role_type"], "content": content}
             if (
                 cache_bottom
@@ -675,13 +704,50 @@ class PromptCompiler:
             else:
                 chat_injections.append((block, message))
 
+        # Legacy saved pipelines and imported SillyTavern presets that predate
+        # the story_summary block still receive active hierarchical summaries
+        # automatically right before chat_history. Pipelines that include a
+        # story_summary block explicitly stay in full control (including disabling it).
+        auto_summary_entry = None
+        if not has_summary_block and state.get("story_summaries"):
+            fallback_summary_text = render_story_summaries(state.get("story_summaries"))
+            if fallback_summary_text.strip():
+                auto_block = {
+                    "id": "engine_story_summary",
+                    "type": "story_summary",
+                    "source": "engine",
+                    "enabled": True,
+                    "role_type": "system",
+                    "placement": "system_relative",
+                    "depth": None,
+                    "order": None,
+                    "display_name": "Story Summary",
+                    "category": "utility",
+                    "generation_types": None,
+                    "config": {},
+                }
+                auto_trace = self._trace(auto_block)
+                trace.append(auto_trace)
+                auto_summary_entry = ({"role": "system", "content": fallback_summary_text}, auto_trace)
+                summary_rendered = True
+
+        # Only hide summarized turns from chat_history when the summary itself
+        # is actually present in this compiled prompt.
+        covered_through = state.get("summary_covered_through_turn") if summary_rendered else None
+        if not isinstance(covered_through, int) or isinstance(covered_through, bool):
+            covered_through = None
+
         if history_block is not None:
             max_turns = history_block.get("config", {}).get("max_turns")
-            history_messages = self._chat_history_messages(state, max_turns)
+            history_messages = self._chat_history_messages(
+                state, max_turns, covered_through_turn=covered_through
+            )
         elif not has_history_block:
             # Pipelines without an explicit chat_history block keep the
-            # legacy behavior: the full transcript follows the system blocks.
-            history_messages = self._chat_history_messages(state)
+            # legacy behavior: the transcript follows the system blocks.
+            history_messages = self._chat_history_messages(
+                state, covered_through_turn=covered_through
+            )
         else:
             # A chat_history block exists but is disabled or filtered out:
             # the transcript is deliberately omitted this generation.
@@ -691,6 +757,11 @@ class PromptCompiler:
         chat_start = None
         for message, entry in system_entries:
             if message is None:
+                if auto_summary_entry is not None:
+                    s_msg, s_entry = auto_summary_entry
+                    s_entry["message_index"] = len(messages)
+                    messages.append(s_msg)
+                    auto_summary_entry = None
                 chat_start = len(messages)
                 if history_messages:
                     entry["message_index"] = len(messages)
@@ -701,6 +772,11 @@ class PromptCompiler:
                 continue
             entry["message_index"] = len(messages)
             messages.append(message)
+
+        if auto_summary_entry is not None:
+            s_msg, s_entry = auto_summary_entry
+            s_entry["message_index"] = len(messages)
+            messages.append(s_msg)
 
         if not has_history_block:
             chat_start = len(messages)
@@ -801,6 +877,9 @@ class PromptCompiler:
             text = self._render_character_context(state, config)
             return self.resolve_macros(text, state)
 
+        if block_type == "story_summary":
+            return render_story_summaries(state.get("story_summaries"))
+
         if block_type == "module_prompt":
             text = config.get("text", "")
             return self.resolve_macros(text, state)
@@ -883,22 +962,35 @@ class PromptCompiler:
         ]
         return "\n".join(lines)
 
-    def _chat_history_messages(self, state: dict[str, Any], max_turns: int | None = None) -> list[dict[str, str]]:
-        messages = []
-        for message in state.get("chat_messages", []):
-            role = message.get("role")
-            content = message.get("content")
-            if not isinstance(content, str) or not content.strip():
-                continue
-            # Slash-command exchanges (/inventory, /plot, ...) are player-facing
-            # chrome, not story; keep them out of the storyteller's prompt.
-            meta = message.get("meta")
-            if isinstance(meta, dict) and meta.get("command"):
-                continue
-            if role == "ai":
-                role = "assistant"
-            if role in {"user", "assistant", "system"}:
-                messages.append({"role": role, "content": content})
+    def _chat_history_messages(
+        self,
+        state: dict[str, Any],
+        max_turns: int | None = None,
+        covered_through_turn: int | None = None,
+    ) -> list[dict[str, str]]:
+        if covered_through_turn is not None:
+            turns, trailing = segment_chat_turns(state.get("chat_messages", []))
+            messages: list[dict[str, str]] = []
+            for bucket in turns:
+                if bucket["turn"] > covered_through_turn:
+                    messages.extend(bucket["messages"])
+            messages.extend(trailing)
+        else:
+            messages = []
+            for message in state.get("chat_messages", []):
+                role = message.get("role")
+                content = message.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                # Slash-command exchanges (/inventory, /plot, ...) are player-facing
+                # chrome, not story; keep them out of the storyteller's prompt.
+                meta = message.get("meta")
+                if isinstance(meta, dict) and meta.get("command"):
+                    continue
+                if role == "ai":
+                    role = "assistant"
+                if role in {"user", "assistant", "system"}:
+                    messages.append({"role": role, "content": content})
 
         if max_turns is None:
             return messages

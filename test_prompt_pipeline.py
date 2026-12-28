@@ -35,6 +35,7 @@ def test_default_pipeline_compiles_messages():
         "player_character_context",
         "engine_context",
         "storyteller_task",
+        "story_summary",
         "chat_history",
     ]
     print("Default prompt pipeline compile test passed.")

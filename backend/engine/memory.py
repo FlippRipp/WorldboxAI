@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import os
 import json
 import sqlite3
@@ -52,6 +53,22 @@ _WORLD_COLUMNS = {
     # block. NULL = normal placement. Only set on lorebook rows.
     "injection_depth": "INTEGER",
 }
+
+_STORY_SUMMARY_COLUMNS = {
+    "id": "TEXT PRIMARY KEY",
+    "tier": "TEXT NOT NULL",           # 'chapter' | 'act' | 'arc'
+    "seq": "INTEGER NOT NULL",         # 1-based sequence number within tier
+    "start_turn": "INTEGER NOT NULL",  # inclusive turn number (0 = opening scene)
+    "end_turn": "INTEGER NOT NULL",    # inclusive turn number
+    "title": "TEXT DEFAULT ''",
+    "summary": "TEXT NOT NULL",
+    "compacted_into": "TEXT DEFAULT ''",  # parent summary id once rolled up; '' = active
+    "created_turn": "INTEGER NOT NULL",
+    "updated_at": "TEXT DEFAULT ''",
+}
+
+SUMMARY_TIERS = ("chapter", "act", "arc")
+_SUMMARY_TIER_RANK = {"arc": 0, "act": 1, "chapter": 2}
 
 
 def _connect(path: str) -> sqlite3.Connection:
@@ -110,6 +127,8 @@ class MemoryManager:
         self.conn = _connect(self._db_file)
         self._create_table(self.conn, "memories", _MEMORY_COLUMNS)
         self._ensure_columns(self.conn, "memories", _MEMORY_COLUMNS)
+        self._create_table(self.conn, "story_summaries", _STORY_SUMMARY_COLUMNS)
+        self._ensure_columns(self.conn, "story_summaries", _STORY_SUMMARY_COLUMNS)
 
         self._world_conn = None
 
@@ -209,6 +228,193 @@ class MemoryManager:
     def rollback_memories(self, target_turn: int):
         self.conn.execute("DELETE FROM memories WHERE turn_generated > ?", (target_turn,))
         self.conn.commit()
+        self.rollback_story_summaries(target_turn)
+
+    # ── hierarchical story summaries (chapter -> act -> arc) ─────────────────
+
+    @staticmethod
+    def _format_summary_row(row) -> dict:
+        d = dict(row)
+        return {
+            "id": d.get("id", ""),
+            "tier": d.get("tier", "chapter"),
+            "seq": int(d.get("seq", 0) or 0),
+            "start_turn": int(d.get("start_turn", 0) or 0),
+            "end_turn": int(d.get("end_turn", 0) or 0),
+            "title": d.get("title", "") or "",
+            "summary": d.get("summary", "") or "",
+            "compacted_into": d.get("compacted_into", "") or "",
+            "created_turn": int(d.get("created_turn", 0) or 0),
+            "updated_at": d.get("updated_at", "") or "",
+        }
+
+    def add_story_summary(
+        self,
+        *,
+        tier: str,
+        seq: int,
+        start_turn: int,
+        end_turn: int,
+        summary: str,
+        created_turn: int,
+        title: str = "",
+        summary_id: str | None = None,
+    ) -> dict:
+        if tier not in SUMMARY_TIERS:
+            raise ValueError(f"Unsupported story summary tier: {tier!r}")
+        sid = summary_id or str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            """INSERT INTO story_summaries
+               (id, tier, seq, start_turn, end_turn, title, summary,
+                compacted_into, created_turn, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)""",
+            (
+                sid, tier, int(seq), int(start_turn), int(end_turn),
+                (title or "").strip(), (summary or "").strip(),
+                int(created_turn), now,
+            ),
+        )
+        self.conn.commit()
+        return self.get_story_summary(sid)
+
+    def mark_summaries_compacted(self, child_ids: list[str], parent_id: str) -> None:
+        if not child_ids or not parent_id:
+            return
+        placeholders = ",".join("?" for _ in child_ids)
+        self.conn.execute(
+            f"UPDATE story_summaries SET compacted_into = ? WHERE id IN ({placeholders})",
+            (parent_id, *child_ids),
+        )
+        self.conn.commit()
+
+    def get_story_summary(self, summary_id: str) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT * FROM story_summaries WHERE id = ?",
+            (summary_id,),
+        ).fetchone()
+        return self._format_summary_row(row) if row is not None else None
+
+    def get_active_story_summaries(self, tier: Optional[str] = None) -> list[dict]:
+        """Return uncompacted summaries in chronological order (arcs -> acts -> chapters)."""
+        if tier is not None:
+            rows = self.conn.execute(
+                """SELECT * FROM story_summaries
+                   WHERE COALESCE(compacted_into, '') = '' AND tier = ?
+                   ORDER BY start_turn ASC, end_turn ASC, seq ASC""",
+                (tier,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """SELECT * FROM story_summaries
+                   WHERE COALESCE(compacted_into, '') = ''
+                   ORDER BY start_turn ASC, end_turn ASC, seq ASC""",
+            ).fetchall()
+        items = [self._format_summary_row(r) for r in rows]
+        items.sort(key=lambda s: (s["start_turn"], _SUMMARY_TIER_RANK.get(s["tier"], 9), s["seq"]))
+        return items
+
+    def list_story_summaries(self, include_archived: bool = True) -> list[dict]:
+        if include_archived:
+            rows = self.conn.execute(
+                "SELECT * FROM story_summaries ORDER BY start_turn ASC, end_turn ASC, seq ASC"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """SELECT * FROM story_summaries
+                   WHERE COALESCE(compacted_into, '') = ''
+                   ORDER BY start_turn ASC, end_turn ASC, seq ASC"""
+            ).fetchall()
+        items = [self._format_summary_row(r) for r in rows]
+        items.sort(key=lambda s: (_SUMMARY_TIER_RANK.get(s["tier"], 9), s["start_turn"], s["seq"]))
+        return items
+
+    def get_last_summarized_turn(self) -> Optional[int]:
+        row = self.conn.execute(
+            "SELECT MAX(end_turn) AS max_turn FROM story_summaries"
+        ).fetchone()
+        if row is None or row["max_turn"] is None:
+            return None
+        return int(row["max_turn"])
+
+    def next_summary_seq(self, tier: str) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM story_summaries WHERE tier = ?",
+            (tier,),
+        ).fetchone()
+        return int(row["max_seq"] if row is not None else 0) + 1
+
+    def update_story_summary(
+        self,
+        summary_id: str,
+        *,
+        summary: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> Optional[dict]:
+        sets, params = [], []
+        if summary is not None:
+            sets.append("summary = ?")
+            params.append(summary.strip())
+        if title is not None:
+            sets.append("title = ?")
+            params.append(title.strip())
+        if not sets:
+            return self.get_story_summary(summary_id)
+        sets.append("updated_at = ?")
+        params.append(datetime.now(timezone.utc).isoformat())
+        cursor = self.conn.execute(
+            f"UPDATE story_summaries SET {', '.join(sets)} WHERE id = ?",
+            (*params, summary_id),
+        )
+        self.conn.commit()
+        if cursor.rowcount == 0:
+            return None
+        return self.get_story_summary(summary_id)
+
+    def delete_story_summary(self, summary_id: str) -> bool:
+        """Delete a summary and un-archive any direct children that had been
+        compacted into it, so rolling up can be cleanly undone."""
+        cursor = self.conn.execute(
+            "DELETE FROM story_summaries WHERE id = ?",
+            (summary_id,),
+        )
+        if cursor.rowcount == 0:
+            return False
+        self.conn.execute(
+            "UPDATE story_summaries SET compacted_into = '' WHERE compacted_into = ?",
+            (summary_id,),
+        )
+        self.conn.commit()
+        return True
+
+    def rollback_story_summaries(self, target_turn: int) -> int:
+        """Delete any summaries whose turn range extends past target_turn (or
+        were created after target_turn) and un-archive any surviving children
+        whose parent was rolled back."""
+        rows = self.conn.execute(
+            "SELECT id FROM story_summaries WHERE end_turn > ?",
+            (int(target_turn),),
+        ).fetchall()
+        deleted_ids = [r["id"] for r in rows]
+        if not deleted_ids:
+            return 0
+        placeholders = ",".join("?" for _ in deleted_ids)
+        self.conn.execute(
+            f"DELETE FROM story_summaries WHERE id IN ({placeholders})",
+            deleted_ids,
+        )
+        self.conn.execute(
+            f"UPDATE story_summaries SET compacted_into = '' WHERE compacted_into IN ({placeholders})",
+            deleted_ids,
+        )
+        self.conn.commit()
+        return len(deleted_ids)
+
+    def get_story_summary_count(self) -> int:
+        try:
+            return int(self.conn.execute("SELECT COUNT(*) FROM story_summaries").fetchone()[0])
+        except Exception:
+            return 0
 
     @classmethod
     def rollback_at_path(cls, db_path: str, target_turn: int) -> bool:

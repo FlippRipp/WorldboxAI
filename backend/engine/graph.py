@@ -4,6 +4,7 @@ from backend.sdk.mock_sdk import WorldBoxSDK, ValidationVeto
 from backend.engine.registry import ModuleRegistry
 from backend.engine.llm import LLMService
 from backend.engine.memory import MemoryManager
+from backend.engine.story_summarizer import StorySummarizer
 from backend.engine.prompt_pipeline import PromptCompiler, build_auto_player_action_prompt
 from backend.engine.narrative_voice import (
     DEFAULT_PERSPECTIVE,
@@ -64,6 +65,7 @@ class EngineGraph:
         # Bound to the active save before any turn runs; None while no story
         # is loaded.
         self.memory_db_path = None
+        self.summarizer = StorySummarizer(self)
         # Story-source providers registered by modules (e.g. wb_worldgen). Maps a
         # source type -> async provider used by create_save to build a story.
         self.story_sources = {}
@@ -100,25 +102,38 @@ class EngineGraph:
 
     def _register_settings(self):
         self.settings.register(
-            "librarian.frequency", "slider", 3,
-            label="Memory Generation Frequency",
+            "memory.summary_enabled", "toggle", True,
+            label="Hierarchical Story Summaries",
             category="Memory",
-            description="Generate new structured AI memories every N turns",
-            min=1, max=20,
+            description="Automatically compact older turns in the background into Chapter -> Act -> Arc summaries and keep only recent uncovered turns verbatim in chat history.",
         )
         self.settings.register(
-            "librarian.chunk_size", "slider", 3,
-            label="Memory Chunk Size",
+            "memory.keep_recent_turns", "slider", 4,
+            label="Recent Verbatim Turns",
             category="Memory",
-            description="Number of recent history turns to summarize per memory chunk",
-            min=1, max=10,
+            description="Minimum number of recent turns kept verbatim in chat history before older turns are compacted into a Chapter summary.",
+            min=2, max=20,
         )
         self.settings.register(
-            "memory.rag_limit", "slider", 3,
-            label="RAG Memory Limit",
+            "memory.chapter_size", "slider", 4,
+            label="Turns per Chapter",
             category="Memory",
-            description="Max number of past memories to inject into each turn's context",
-            min=1, max=10,
+            description="Number of turns compacted together into each Chapter summary.",
+            min=2, max=12,
+        )
+        self.settings.register(
+            "memory.chapters_per_act", "slider", 4,
+            label="Chapters per Act",
+            category="Memory",
+            description="Number of oldest Chapter summaries consolidated into an Act summary (keeping the newest Chapter vivid).",
+            min=2, max=10,
+        )
+        self.settings.register(
+            "memory.acts_per_arc", "slider", 4,
+            label="Acts per Arc",
+            category="Memory",
+            description="Number of oldest Act summaries distilled into an Arc summary (keeping the newest Act detailed).",
+            min=2, max=10,
         )
         self.settings.register(
             "world.narrative_style", "text", "exploration-driven",
@@ -197,6 +212,24 @@ class EngineGraph:
         settings = getattr(self, "settings", None)
         return bool(settings and settings.get("prompt.cache_dynamic_state_bottom"))
 
+    def _summary_enabled(self) -> bool:
+        settings = getattr(self, "settings", None)
+        if settings is None or not hasattr(settings, "get"):
+            return True
+        val = settings.get("memory.summary_enabled")
+        return True if val is None else bool(val)
+
+    def _load_active_story_summaries(self) -> tuple[list[dict], int | None]:
+        """Return (active_summaries, covered_through_turn) when summaries are
+        enabled and initialized, else ([], None)."""
+        memory = getattr(self, "memory", None)
+        if not self._summary_enabled() or memory is None:
+            return [], None
+        summaries = memory.get_active_story_summaries()
+        if not summaries:
+            return [], None
+        return summaries, memory.get_last_summarized_turn()
+
     def register_story_source(self, source_type: str, provider):
         """Register a story-source provider (e.g. the world module's world source).
 
@@ -208,10 +241,14 @@ class EngineGraph:
 
     def set_memory_path(self, memory_db_path: str):
         if memory_db_path != self.memory_db_path:
+            if getattr(self, "summarizer", None) is not None:
+                self.summarizer.cancel()
             self.memory_db_path = memory_db_path
             self.memory = None
 
     def close_memory(self):
+        if getattr(self, "summarizer", None) is not None:
+            self.summarizer.cancel()
         if self.memory is not None:
             self.memory.close()
             self.memory = None
@@ -220,6 +257,8 @@ class EngineGraph:
         pass
 
     def rollback_memory(self, target_turn: int) -> bool:
+        if getattr(self, "summarizer", None) is not None:
+            self.summarizer.cancel()
         if self.memory is not None:
             self.memory.rollback_memories(target_turn)
             return True
@@ -494,6 +533,8 @@ class EngineGraph:
         # on_turn_stopped.
         self._stream_subscribers = []
         await self._dispatch_lifecycle_hook("on_turn_stopped", state, reason)
+        if reason == "completed" and getattr(self, "summarizer", None) is not None:
+            self.summarizer.schedule_background(state)
 
     def _wrap_stream_callback(self, emit_token):
         """Emit each token to the UI as before, then fan it out to the
@@ -1071,19 +1112,20 @@ class EngineGraph:
         input_text = state.get("input_text", "")
 
         async def retrieve_rag() -> list[str]:
-            """Embed this turn's input and query the memory/world indexes,
-            returning the resulting context blocks. Mutates the retrieval
-            bookkeeping (retrieved_ids, sticky, world_entries) in the
-            enclosing scope."""
+            """Embed this turn's input for the world/lorebook index when active.
+            Story continuity is supplied by hierarchical Chapter/Act/Arc
+            summaries instead of story RAG. Mutates retrieval bookkeeping
+            (sticky, world_entries) in the enclosing scope."""
             nonlocal last_context_query
             blocks = []
             if not input_text:
                 return blocks
             last_context_query = input_text
             try:
-                rag_limit = self.settings.get("memory.rag_limit")
-                world_rag_limit = self.settings.get("world.rag_limit")
+                world_rag_limit = self.settings.get("world.rag_limit") or 0
                 want_world = world_rag_limit > 0 and self.memory.has_world_index()
+                if not want_world:
+                    return blocks
 
                 # Build a location-enriched query so vague inputs (e.g. "I look around")
                 # still surface entries relevant to the player's current position.
@@ -1094,64 +1136,41 @@ class EngineGraph:
                     loc_info.get("region", "") or state.get("player_location_region", ""),
                 ]))
 
-                embed_calls = [self.llm.get_embedding(input_text,
-                    inspector_ctx={"call_type": "embedding", "step": "gather_context_node"})]
-                if want_world and location_hints:
-                    world_query_text = f"{input_text} {location_hints}".strip()
-                    embed_calls.append(self.llm.get_embedding(
-                        world_query_text,
-                        inspector_ctx={"call_type": "embedding", "step": "gather_context_node_world"},
-                    ))
-                vectors = await asyncio.gather(*embed_calls)
-                query_vector = vectors[0]
-                world_query_vector = vectors[1] if len(vectors) > 1 else query_vector
+                world_query_text = f"{input_text} {location_hints}".strip() if location_hints else input_text
+                world_query_vector = await self.llm.get_embedding(
+                    world_query_text,
+                    inspector_ctx={"call_type": "embedding", "step": "gather_context_node_world"},
+                )
 
-                search_mem_params = inspect.signature(self.memory.search_memories).parameters
-                if "current_node_id" in search_mem_params:
-                    memories = self.memory.search_memories(
-                        query_vector, turn, limit=rag_limit,
-                        current_node_id=state.get("player_location_node_id") or "",
+                allowed_node_ids = None
+                wd = state.get("world_data")
+                if isinstance(wd, dict) and _world_shared.maps_by_id(wd):
+                    visited, known, rumored = _world_shared.knowledge_sets(state)
+                    allowed_node_ids = visited | known | set(rumored.keys())
+                    cur_mid = _world_shared.player_map_id(state)
+                    cur_nid = state.get("player_location_node_id")
+                    if cur_mid and cur_nid:
+                        for nb in _world_shared.neighbors_of(wd, cur_mid, cur_nid):
+                            if nb.get("name") and nb.get("id"):
+                                allowed_node_ids.add(nb["id"])
+                search_world_params = inspect.signature(self.memory.search_world).parameters
+                if allowed_node_ids is not None and "allowed_node_ids" in search_world_params:
+                    world_hits = self.memory.search_world(
+                        world_query_vector, limit=world_rag_limit,
+                        allowed_node_ids=allowed_node_ids,
                     )
                 else:
-                    memories = self.memory.search_memories(query_vector, turn, limit=rag_limit)
-                if memories:
-                    memory_block = "<rag_memories>\n"
-                    for m in memories:
-                        memory_block += f"- {m['text']}\n"
-                        retrieved_ids.append(m.get("id", ""))
-                    memory_block += "</rag_memories>"
-                    blocks.append(memory_block)
-
-                if want_world:
-                    allowed_node_ids = None
-                    wd = state.get("world_data")
-                    if isinstance(wd, dict) and _world_shared.maps_by_id(wd):
-                        visited, known, rumored = _world_shared.knowledge_sets(state)
-                        allowed_node_ids = visited | known | set(rumored.keys())
-                        cur_mid = _world_shared.player_map_id(state)
-                        cur_nid = state.get("player_location_node_id")
-                        if cur_mid and cur_nid:
-                            for nb in _world_shared.neighbors_of(wd, cur_mid, cur_nid):
-                                if nb.get("name") and nb.get("id"):
-                                    allowed_node_ids.add(nb["id"])
-                    search_world_params = inspect.signature(self.memory.search_world).parameters
-                    if allowed_node_ids is not None and "allowed_node_ids" in search_world_params:
-                        world_hits = self.memory.search_world(
-                            world_query_vector, limit=world_rag_limit,
-                            allowed_node_ids=allowed_node_ids,
-                        )
-                    else:
-                        world_hits = self.memory.search_world(world_query_vector, limit=world_rag_limit)
-                    for we in world_hits:
-                        # (Re-)trigger stickiness: retrieval starts/refreshes
-                        # the entry's active window.
-                        if we.get("sticky_turns", 0) > 0 and we.get("source_id"):
-                            sticky[we["source_id"]] = turn + int(we["sticky_turns"])
-                        if we["id"] not in seen_world_row_ids:
-                            world_entries.append(we)
-                            seen_world_row_ids.add(we["id"])
+                    world_hits = self.memory.search_world(world_query_vector, limit=world_rag_limit)
+                for we in world_hits:
+                    # (Re-)trigger stickiness: retrieval starts/refreshes
+                    # the entry's active window.
+                    if we.get("sticky_turns", 0) > 0 and we.get("source_id"):
+                        sticky[we["source_id"]] = turn + int(we["sticky_turns"])
+                    if we["id"] not in seen_world_row_ids:
+                        world_entries.append(we)
+                        seen_world_row_ids.add(we["id"])
             except Exception as e:
-                print(f"Error fetching RAG memories: {e}")
+                print(f"Error fetching world RAG entries: {e}")
             return blocks
 
         # Location/world context is contributed by modules (e.g. wb_worldgen) via
@@ -1164,8 +1183,7 @@ class EngineGraph:
                 context_strings.append(f"<{mod_id}>\n{result['context_string']}\n</{mod_id}>")
 
         # The module hooks read only `state`, never this turn's retrieval, so
-        # RAG (embeddings + vector search) runs concurrently with them instead
-        # of ahead of them.
+        # World RAG runs concurrently with them instead of ahead of them.
         rag_blocks, accumulated = await asyncio.gather(
             retrieve_rag(),
             self._run_modules_in_levels(
@@ -1200,6 +1218,7 @@ class EngineGraph:
         ]
 
         gathered_context.extend(context_strings)
+        story_summaries, summary_covered_through_turn = self._load_active_story_summaries()
 
         return_val = {
             "current_context": gathered_context,
@@ -1208,6 +1227,8 @@ class EngineGraph:
             "last_context_query": last_context_query,
             "sticky_world_entries": sticky,
             "lore_depth_injections": lore_depth_injections,
+            "story_summaries": story_summaries,
+            "summary_covered_through_turn": summary_covered_through_turn,
             "module_data": accumulated.get("module_data", dict(state.get("module_data", {}))),
         }
         if "world_data" in accumulated and accumulated["world_data"] is not state.get("world_data"):
@@ -1339,9 +1360,14 @@ class EngineGraph:
         return " ".join(action.split())
 
     async def compile_prompt_preview(self, state: WorldState, prompt_pipeline: list[dict]) -> dict:
-        module_prompt_blocks = await self._module_prompt_blocks(state)
+        preview_state = dict(state)
+        summaries, covered_through = self._load_active_story_summaries()
+        if summaries and not preview_state.get("story_summaries"):
+            preview_state["story_summaries"] = summaries
+            preview_state["summary_covered_through_turn"] = covered_through
+        module_prompt_blocks = await self._module_prompt_blocks(preview_state)
         return self.prompt_compiler.compile(
-            state,
+            preview_state,
             pipeline=prompt_pipeline,
             module_blocks=module_prompt_blocks,
             strict_post_processing=self._strict_post_processing_enabled(),
@@ -1569,7 +1595,7 @@ class EngineGraph:
                                                "last_input_text": state.get("input_text", ""), "turn": turn})
 
     async def librarian_node(self, state: WorldState):
-        await self.sdk.ui.emit_status("librarian", "Recording memories…")
+        await self.sdk.ui.emit_status("librarian", "Updating story records…")
         await self._ensure_memory()
 
         if hasattr(self.llm, "set_narrative_voice_note"):
@@ -1577,61 +1603,12 @@ class EngineGraph:
                 state_pronoun_grounding(state, settings=getattr(self, "settings", None))
             )
 
-        turn = state.get("turn", 1)
-        history = state.get("history", [])
         result = {}
         
-        # Run memory pruning
-        self.memory.purge_decayed_memories(turn)
-        
-        # Run semantic extraction based on configured frequency
-        frequency = self.settings.get("librarian.frequency")
-        if turn % frequency == 0 and history:
-            print(f"\n[Node: Librarian] Summarizing recent history at turn {turn} (frequency={frequency})...")
-            chunk_size = min(self.settings.get("librarian.chunk_size"), len(history))
-            recent_texts = [
-                cleaned for cleaned in (_strip_html_comments(t) for t in history[-chunk_size:]) if cleaned
-            ]
-            combined_text = "\n".join(recent_texts)
-            if turn <= 0:
-                # Post-intro pass: the opening scene is turn 0, not a span.
-                turn_range = "the opening scene"
-            else:
-                turn_start = max(1, turn - chunk_size + 1)
-                turn_range = f"turns {turn_start}-{turn}"
-            
-            try:
-                memory_summary = await self.llm.summarize_memory_structured(combined_text, turn_range,
-                    inspector_ctx={"call_type": "librarian", "step": "librarian_node:summary"})
-                vector = await self.llm.get_embedding(memory_summary.summary,
-                    inspector_ctx={"call_type": "embedding", "step": "librarian_node:embed"})
-                importance = await self.llm.score_memory_importance_structured(
-                    memory_summary.summary, memory_summary.entities, memory_summary.topics,
-                    inspector_ctx={"call_type": "librarian", "step": "librarian_node:importance"},
-                )
-                
-                add_kwargs = {
-                    "vector": vector,
-                    "text": combined_text,
-                    "turn": turn,
-                    "importance": importance.importance,
-                    "summary": memory_summary.summary,
-                    "entities": memory_summary.entities,
-                    "topics": memory_summary.topics,
-                    "turn_range": memory_summary.turn_range or turn_range,
-                    "reason": importance.reason,
-                    "permanent": importance.permanent,
-                }
-                if "location_node_id" in inspect.signature(self.memory.add_memory).parameters:
-                    add_kwargs["location_node_id"] = state.get("player_location_node_id") or ""
-                    add_kwargs["location_map_id"] = state.get("player_location_map_id") or ""
-                    add_kwargs["location_region"] = state.get("player_location_region") or ""
-                memory_id = self.memory.add_memory(**add_kwargs)
-                print(f"[Node: Librarian] Added memory (importance={importance.importance}, permanent={importance.permanent}): {memory_summary.summary[:120]}")
-                result["last_stored_memory_id"] = memory_id
-            except Exception as e:
-                print(f"[Node: Librarian] Error generating memory: {e}")
-        
+        # Hierarchical story summaries (Chapter -> Act -> Arc) run asynchronously
+        # in the background via engine.summarizer.schedule_background when the
+        # completed turn finishes in dispatch_turn_stopped.
+
         # Capture sanctioned canonical-character updates a module's on_librarian may
         # return (e.g. wb_character_tracker evolving appearance/identity/personality).
         # Only the whitelisted identity fields are accepted from modules.

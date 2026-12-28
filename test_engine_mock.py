@@ -493,8 +493,10 @@ async def _turn_output_carries_retrieval_tracking():
 
             try:
                 await engine.ensure_memory()
-                vector = await engine.llm.get_embedding("An earlier event")
-                engine.memory.add_memory(vector, "An earlier event", turn=0, importance=5)
+                engine.memory.add_story_summary(
+                    tier="chapter", seq=1, start_turn=0, end_turn=0,
+                    title="Arrival", summary="Arrived in the harbor town.", created_turn=1,
+                )
                 engine.memory.init_world_index(os.path.join(temp_dir, "world_index"))
                 await engine.memory.embed_world(
                     {"lore": {"premise": "A quiet harbor town."}}, engine.llm)
@@ -513,8 +515,10 @@ async def _turn_output_carries_retrieval_tracking():
                 result = await engine.app.ainvoke(state)
 
                 assert result["last_context_query"] == "I inspect the room."
-                assert len(result["last_retrieved_memory_ids"]) > 0
+                assert result["last_retrieved_memory_ids"] == []
                 assert len(result["last_retrieved_world_ids"]) > 0
+                assert len(result["story_summaries"]) == 1
+                assert result["summary_covered_through_turn"] == 0
             finally:
                 engine.close_memory()
     finally:

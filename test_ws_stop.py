@@ -148,10 +148,10 @@ def test_intro_runs_post_storyteller_pipeline(tmp_path, monkeypatch):
     # The opening keeps its turn-0 identity — swipes, regenerate and delete
     # all rely on it — even though the reader normally advances the counter.
     assert done["state"]["turn"] == 0
-    # The librarian ran over the opening scene and memorized it.
-    assert done["state"].get("last_stored_memory_id")
-    memories = server.engine.memory.list_all_memories()
-    assert any(m["turn_generated"] == 0 for m in memories)
+    # Reader + librarian post-pass ran over the opening scene (initializing the
+    # memory store and running module state mutations like wb_time_tracker).
+    assert server.engine.memory is not None
+    assert (done["state"].get("module_data") or {}).get("wb_time_tracker", {}).get("clock") is not None
 
 
 def test_npc_delete_command_removes_character_end_to_end(tmp_path, monkeypatch):
@@ -368,13 +368,20 @@ def test_delete_turn_removes_summary_and_introduced_npc_memories(tmp_path, monke
             assert done_t3["type"] == "done"
 
         assert session_manager.state["turn"] == 3
+        # Seed a hierarchical chapter summary spanning turns 0-3 (simulating
+        # background compaction) so delete-turn must roll back BOTH NPC memories
+        # and story_summaries on disk and inside the repacked .wbx archive.
+        ch = server.engine.memory.add_story_summary(
+            tier="chapter", seq=1, start_turn=0, end_turn=3,
+            title="Market Fountain", summary="Met Seraphine at the fountain.", created_turn=3,
+        )
+        first_summary_id = ch["id"]
+
         before_delete = server.engine.memory.list_all_memories(limit=100)
         seraphine_mems = [m for m in before_delete if "Seraphine" in m["text"]]
-        summaries_1_3 = [m for m in before_delete if m["turn_range"] == "turns 1-3"]
         assert len(seraphine_mems) >= 2  # encounter memory + permanent profile
         assert all(m["turn_generated"] == 3 for m in seraphine_mems)
-        assert len(summaries_1_3) == 1
-        first_summary_id = summaries_1_3[0]["id"]
+        assert len(server.engine.memory.list_story_summaries()) == 1
 
         # Simulate lazy unopened memory store (e.g. after server restart/reload)
         # before deleting turn 3.
@@ -386,14 +393,15 @@ def test_delete_turn_removes_summary_and_introduced_npc_memories(tmp_path, monke
         assert del_resp.status_code == 200
         assert del_resp.json()["state"]["turn"] == 2
 
-        # Both the turns 1-3 summary AND Seraphine's memories must be gone on disk...
+        # Both the chapter summary AND Seraphine's memories must be gone on disk...
         check_mm = MemoryManager(session_manager.get_memory_path(), embedding_dim=3)
         try:
             after_delete = check_mm.list_all_memories(limit=100)
+            after_summaries = check_mm.list_story_summaries()
         finally:
             check_mm.close()
         assert not any("Seraphine" in m["text"] for m in after_delete)
-        assert not any(m["turn_range"] == "turns 1-3" for m in after_delete)
+        assert after_summaries == []
 
         # ...and inside the repacked .wbx archive too.
         wbx_path = session_manager.data_dir / "saves" / "autosave.wbx"
@@ -403,13 +411,14 @@ def test_delete_turn_removes_summary_and_introduced_npc_memories(tmp_path, monke
         wbx_mm = MemoryManager(str(extracted_dir / "vector_index"), embedding_dim=3)
         try:
             wbx_mems = wbx_mm.list_all_memories(limit=100)
+            wbx_summaries = wbx_mm.list_story_summaries()
         finally:
             wbx_mm.close()
         assert not any("Seraphine" in m["text"] for m in wbx_mems)
-        assert not any(m["turn_range"] == "turns 1-3" for m in wbx_mems)
+        assert wbx_summaries == []
 
-        # Rewrite turn 3 with different action (no Seraphine): old memories must
-        # not leak into retrieval or coexist with the new turns 1-3 summary.
+        # Rewrite turn 3 with different action (no Seraphine): old memories and
+        # rolled-back summary must not resurface.
         monkeypatch.setattr(server.engine.llm, "extract_mutations", orig_extract)
         monkeypatch.setattr(server.engine.sdk.llm, "generate", orig_sdk_generate)
 
@@ -420,9 +429,7 @@ def test_delete_turn_removes_summary_and_introduced_npc_memories(tmp_path, monke
 
         final_mems = server.engine.memory.list_all_memories(limit=100)
         assert not any("Seraphine" in m["text"] for m in final_mems)
-        final_summaries = [m for m in final_mems if m["turn_range"] == "turns 1-3"]
-        assert len(final_summaries) == 1
-        assert final_summaries[0]["id"] != first_summary_id
+        assert not any(s["id"] == first_summary_id for s in server.engine.memory.list_story_summaries())
     finally:
         server.engine.close_memory()
 
