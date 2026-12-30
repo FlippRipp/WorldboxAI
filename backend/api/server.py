@@ -74,38 +74,50 @@ app.add_middleware(
 
 
 base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-modules_dir = os.path.join(base_dir, "modules")
+modules_dir = os.path.abspath(os.environ.get("WB_MODULES_DIR") or os.path.join(base_dir, "modules"))
+# WB_GLOBAL_DATA_DIR anchors app-wide writable state (API keys, module
+# enablement, debug bridge) outside the code directory — essential on Android
+# where OTA updates swap the code folder without touching user state.
+global_data_dir = os.path.abspath(os.environ.get("WB_GLOBAL_DATA_DIR") or os.path.join(base_dir, "data"))
+# Also load a user-owned .env inside global_data_dir (e.g. migrated from
+# Termux's backend/.env on Android).
+_global_env_path = os.path.join(global_data_dir, ".env")
+if os.path.isfile(_global_env_path):
+    load_dotenv(_global_env_path, override=False)
+
 # WB_DATA_DIR selects the active data root — a "profile". Demo mode (and,
 # later, user profiles) point this at a different directory; everything
 # user-owned (saves, characters, worlds, scenarios, lorebooks, theme,
 # settings, logs) lives under it. API keys are deliberately app-global and
-# stay under the repo's data/ regardless of profile (see provider_manager
+# stay under global_data_dir regardless of profile (see provider_manager
 # below and wb_image_gen's config).
-data_dir = os.path.abspath(os.environ.get("WB_DATA_DIR") or os.path.join(base_dir, "data"))
+data_dir = os.path.abspath(os.environ.get("WB_DATA_DIR") or global_data_dir)
+os.makedirs(global_data_dir, exist_ok=True)
+os.makedirs(data_dir, exist_ok=True)
 
 # Stable identifier for the active data root, reported on /api/health: the
 # frontend namespaces its localStorage (UI state, drafts, onboarding flag)
 # under it so demo mode and future profiles don't share or clobber the
-# default profile's browser-side state. The stock data/ dir maps to
+# default profile's browser-side state. The stock/primary data dir maps to
 # "default", which the frontend translates to bare (un-prefixed) keys so
 # existing browsers keep their state.
-if data_dir == os.path.abspath(os.path.join(base_dir, "data")):
+if data_dir == global_data_dir:
     profile_id = "default"
 else:
     profile_id = hashlib.sha1(data_dir.encode("utf-8")).hexdigest()[:8]
 
 # Module enable/disable/install state is app-wide (like provider API keys):
-# anchored to the repo data dir so all profiles share one module set.
-registry = ModuleRegistry(modules_dir, state_path=os.path.join(base_dir, "data", "modules_state.json"))
+# anchored to global_data_dir so all profiles share one module set.
+registry = ModuleRegistry(modules_dir, state_path=os.path.join(global_data_dir, "modules_state.json"))
 registry.load_all_modules()
 
 backend_settings = SettingsRegistry()
 # Global-scoped settings persist app-wide (not per save); without this bind
 # they would live only in memory and reset on every server restart.
 backend_settings.bind_global(os.path.join(data_dir, "global_engine_settings.json"))
-# Anchored to the repo data dir, not data_dir: provider configs hold API
+# Anchored to global_data_dir, not data_dir: provider configs hold API
 # keys, which are shared across all profiles (demo mode included).
-provider_manager = ProviderManager(os.path.join(base_dir, "data", "providers"))
+provider_manager = ProviderManager(os.path.join(global_data_dir, "providers"))
 engine = EngineGraph(registry, settings_registry=backend_settings, provider_manager=provider_manager)
 session_manager = GameSessionManager(data_dir, settings=backend_settings)
 engine.set_memory_path(session_manager.get_memory_path())
@@ -339,9 +351,9 @@ _module_services = {
     "settings": backend_settings,
     "character_builder": character_builder,
     "data_dir": data_dir,
-    # Always the repo data dir, even when data_dir is a profile root: modules
+    # Always the global data dir, even when data_dir is a profile root: modules
     # keep app-global state (e.g. API keys) here.
-    "global_data_dir": os.path.join(base_dir, "data"),
+    "global_data_dir": global_data_dir,
 }
 def _inject_module_services(mod_id: str, mod_data: dict):
     _set_services = getattr(mod_data.get("backend"), "set_services", None)
@@ -2221,6 +2233,8 @@ async def health_check():
     return {
         "status": "ok" if has_provider else "missing_api_key",
         "profile_id": profile_id,
+        "android": bool(os.environ.get("WB_ANDROID")),
+        "ota_commit": os.environ.get("WB_OTA_COMMIT", ""),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "modules": modules,
         "module_count": len(modules),
@@ -3349,6 +3363,134 @@ async def apply_provider_preset(provider_id: str, request: PresetApplyRequest):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+# ── Portable Backup & Termux-to-Android Migration ──
+from backend.engine.backup_manager import (
+    BackupError,
+    MigrationTokenStore,
+    create_backup_archive,
+    restore_backup_archive,
+    summarize_user_data,
+)
+from starlette.background import BackgroundTask as _BackgroundTask
+
+_migration_tokens = MigrationTokenStore(ttl_seconds=300)
+_backend_env_path = os.path.join(os.path.dirname(__file__), "..", ".env")
+
+
+@app.get("/api/backup/info")
+async def get_backup_info():
+    summary = await asyncio.to_thread(
+        summarize_user_data, data_dir, global_data_dir, _backend_env_path
+    )
+    return {
+        "summary": summary,
+        "migration_token": _migration_tokens.status(),
+        "ota_commit": os.environ.get("WB_OTA_COMMIT", ""),
+        "android": bool(os.environ.get("WB_ANDROID")),
+    }
+
+
+@app.post("/api/backup/migration-token")
+async def create_migration_token():
+    info = _migration_tokens.generate()
+    print(f"[Migration] One-time Termux->App transfer code: {info['code']} (valid {info['ttl_seconds']}s)")
+    return info
+
+
+@app.get("/api/backup/export")
+async def export_backup(
+    include_secrets: bool = Query(True),
+    include_logs: bool = Query(False),
+    migration_code: Optional[str] = Query(None),
+    require_code: bool = Query(False),
+):
+    if require_code or migration_code is not None:
+        if not _migration_tokens.verify_and_consume(migration_code or ""):
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid or expired migration transfer code. Generate a new code in Settings → Backup & Migration.",
+            )
+
+    import tempfile
+    from fastapi.responses import FileResponse as _BackupFileResponse
+
+    fd, tmp_path = tempfile.mkstemp(prefix="wb_backup_", suffix=".zip")
+    os.close(fd)
+    try:
+        await asyncio.to_thread(
+            create_backup_archive,
+            tmp_path,
+            data_dir,
+            global_data_dir,
+            _backend_env_path,
+            include_secrets=include_secrets,
+            include_logs=include_logs,
+        )
+    except Exception as exc:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise HTTPException(status_code=500, detail=f"Failed to create backup: {exc}")
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    filename = f"worldbox-backup-{stamp}.zip"
+
+    def _cleanup(path: str):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    return _BackupFileResponse(
+        tmp_path,
+        media_type="application/zip",
+        filename=filename,
+        background=_BackgroundTask(_cleanup, tmp_path),
+    )
+
+
+@app.post("/api/backup/import")
+async def import_backup(request: Request):
+    import tempfile
+
+    fd, tmp_path = tempfile.mkstemp(prefix="wb_restore_", suffix=".zip")
+    os.close(fd)
+    try:
+        total = 0
+        with open(tmp_path, "wb") as out:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > 1024 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="Backup file exceeds 1 GB upload limit.")
+                out.write(chunk)
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Empty upload body.")
+
+        result = await asyncio.to_thread(
+            restore_backup_archive, tmp_path, data_dir, global_data_dir
+        )
+    except BackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+    # Reload .env and global settings best-effort so changes take effect immediately.
+    env_file = os.path.join(global_data_dir, ".env")
+    if os.path.isfile(env_file):
+        load_dotenv(env_file, override=True)
+    try:
+        backend_settings.bind_global(os.path.join(data_dir, "global_engine_settings.json"))
+    except Exception:
+        pass
+    return result
+
+
 # ── Secure LAN Debug Bridge & Localhost Network Boundary ──
 from backend.engine.debug_bridge import DebugBridgeManager
 from backend.api.routers.debug_bridge import (
@@ -3356,7 +3498,7 @@ from backend.api.routers.debug_bridge import (
     create_debug_bridge_router,
 )
 
-debug_bridge = DebugBridgeManager(os.path.join(base_dir, "data", "debug_bridge"))
+debug_bridge = DebugBridgeManager(os.path.join(global_data_dir, "debug_bridge"))
 
 
 def _broadcast_bridge_state(bridge_status: dict) -> None:
@@ -3389,3 +3531,33 @@ app.include_router(
 # non-loopback peers can only reach `/api/debug-bridge/lan/*` from the exact
 # same local private subnet.
 app.add_middleware(LocalOnlyExceptBridgeMiddleware, bridge=debug_bridge)
+
+
+# ── Static built frontend serving (Android APK / production without Vite) ──
+# Registered last so it never shadows /api/*, /ws*, /widgets/*, or module
+# /assets/{mod_id}/* mounts.
+_frontend_dist_dir = os.path.abspath(
+    os.environ.get("WB_FRONTEND_DIST") or os.path.join(base_dir, "frontend", "dist")
+)
+if os.environ.get("WB_SERVE_FRONTEND", "1") != "0":
+    from fastapi.responses import FileResponse as _StaticFileResponse
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def _serve_spa_frontend(full_path: str):
+        first_segment = full_path.split("/", 1)[0]
+        if first_segment in ("api", "ws", "widgets"):
+            raise HTTPException(status_code=404, detail="Not found")
+        index_html = os.path.join(_frontend_dist_dir, "index.html")
+        if not os.path.isfile(index_html):
+            raise HTTPException(status_code=404, detail="Frontend build not found")
+        if full_path and ".." not in full_path.split("/") and "\\" not in full_path:
+            dist_real = os.path.realpath(_frontend_dist_dir)
+            candidate = os.path.realpath(os.path.join(_frontend_dist_dir, *full_path.split("/")))
+            if candidate.startswith(dist_real + os.sep) and os.path.isfile(candidate):
+                headers = {}
+                if full_path.startswith("assets/"):
+                    headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                else:
+                    headers["Cache-Control"] = "no-cache"
+                return _StaticFileResponse(candidate, headers=headers)
+        return _StaticFileResponse(index_html, headers={"Cache-Control": "no-cache"})

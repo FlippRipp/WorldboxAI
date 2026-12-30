@@ -5,12 +5,14 @@ import AppearanceSettings from './AppearanceSettings';
 import CheatSettings from './CheatSettings';
 import LogSettings from './LogSettings';
 import RemoteBridgeSettings from './RemoteBridgeSettings';
+import BackupSettings from './BackupSettings';
 
 const CATEGORIES = [
   { id: 'model', label: 'Model', icon: '⚙️', description: 'AI providers, models, and API keys' },
   { id: 'storytelling', label: 'Storytelling', icon: '📖', description: 'Default narrative perspective and tense across stories and editors' },
   { id: 'appearance', label: 'Appearance', icon: '🎨', description: 'Theme colors and presets' },
   { id: 'cheats', label: 'Cheats', icon: '🎲', description: 'Bend the rules — applies to every story' },
+  { id: 'backup', label: 'Backup & App', icon: '📦', description: 'Export/import full backups, Termux migration, and Android auto-updates' },
   { id: 'bridge', label: 'Remote Bridge', icon: '🔗', description: 'Pair your local AI assistant for same-LAN diagnostics' },
   { id: 'logs', label: 'Logs', icon: '📜', description: 'Floating LLM inspector toggle, call log downloads, and save-state dumps' },
 ];
@@ -104,6 +106,7 @@ export default function SettingsScreen({ onBack }) {
               {cat.id === 'storytelling' && <StorytellingSettings />}
               {cat.id === 'appearance' && <AppearanceSettings />}
               {cat.id === 'cheats' && <CheatSettings />}
+              {cat.id === 'backup' && <BackupSettings />}
               {cat.id === 'bridge' && <RemoteBridgeSettings />}
               {cat.id === 'logs' && <LogSettings />}
             </section>

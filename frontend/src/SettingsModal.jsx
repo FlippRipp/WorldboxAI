@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { api } from './lib/api';
 import { PERSPECTIVE_OPTIONS, TENSE_OPTIONS, labelForPerspective, labelForTense } from './lib/constants';
 import { useBackTrap } from './hooks/useBackNavigation';
@@ -254,10 +254,117 @@ export default function SettingsModal({ isOpen, onClose, modules, moduleConfigs,
     setModuleValues(initialModule);
   }, [isOpen, scope, modules, moduleConfigs, activeSaveId]);
 
+  const [autoSaveState, setAutoSaveState] = useState('idle'); // 'idle' | 'saving' | 'saved'
+  const dirtyRef = useRef(false);
+  const autoSaveTimerRef = useRef(null);
+  const latestStateRef = useRef({});
+  latestStateRef.current = {
+    engineSettings,
+    engineValues,
+    moduleValues,
+    storyStyle,
+    initialStoryStyle,
+    isGlobal,
+    activeSaveId,
+    scope,
+    onSaveModuleConfigs,
+  };
+
+  const persistCurrent = useCallback(async (overrideModValues = null) => {
+    const cur = latestStateRef.current;
+    const modVals = overrideModValues ?? cur.moduleValues;
+    const engineUpdates = {};
+    Object.values(cur.engineSettings || {}).forEach(items => {
+      items.forEach(s => {
+        if (cur.engineValues[s.key] !== s.value) {
+          engineUpdates[s.key] = cur.engineValues[s.key];
+        }
+      });
+    });
+    let wrote = false;
+    if (Object.keys(engineUpdates).length > 0) {
+      await api.updateSettings(engineUpdates, cur.scope);
+      // Keep baseline in sync so subsequent auto-saves only send new diffs.
+      setEngineSettings(prev => {
+        const next = {};
+        for (const [cat, items] of Object.entries(prev)) {
+          next[cat] = items.map(s => (
+            s.key in engineUpdates ? { ...s, value: engineUpdates[s.key] } : s
+          ));
+        }
+        return next;
+      });
+      wrote = true;
+    }
+    if (
+      !cur.isGlobal &&
+      cur.activeSaveId &&
+      cur.storyStyle &&
+      cur.initialStoryStyle &&
+      (cur.storyStyle.perspective !== cur.initialStoryStyle.perspective ||
+        cur.storyStyle.tense !== cur.initialStoryStyle.tense)
+    ) {
+      await api.setStoryStyle(cur.activeSaveId, cur.storyStyle);
+      setInitialStoryStyle(cur.storyStyle);
+      wrote = true;
+    }
+    if (!cur.isGlobal && cur.onSaveModuleConfigs) {
+      await cur.onSaveModuleConfigs(modVals);
+      wrote = true;
+    }
+    dirtyRef.current = false;
+    return wrote;
+  }, []);
+
+  const scheduleAutoSave = useCallback(() => {
+    dirtyRef.current = true;
+    setAutoSaveState('saving');
+    if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+    autoSaveTimerRef.current = setTimeout(async () => {
+      autoSaveTimerRef.current = null;
+      if (!dirtyRef.current) return;
+      try {
+        await persistCurrent();
+        setSaveError(null);
+        setAutoSaveState('saved');
+      } catch (e) {
+        setSaveError(e.message || 'Failed to save settings.');
+        setAutoSaveState('idle');
+      }
+    }, 450);
+  }, [persistCurrent]);
+
+  // Flush pending edits immediately if the user switches away from the app.
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const flushIfDirty = () => {
+      if (!dirtyRef.current) return;
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      persistCurrent().catch(() => {});
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flushIfDirty();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', flushIfDirty);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', flushIfDirty);
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [isOpen, persistCurrent]);
+
   if (!isOpen) return null;
 
   const handleEngineChange = (key, value) => {
     setEngineValues(prev => ({ ...prev, [key]: value }));
+    scheduleAutoSave();
   };
 
   const handleModuleChange = (modId, key, value) => {
@@ -265,27 +372,15 @@ export default function SettingsModal({ isOpen, onClose, modules, moduleConfigs,
       ...prev,
       [modId]: { ...prev[modId], [key]: value }
     }));
+    scheduleAutoSave();
   };
 
   const saveAll = async (modValues) => {
-    const engineUpdates = {};
-    Object.values(engineSettings).forEach(items => {
-      items.forEach(s => {
-        if (engineValues[s.key] !== s.value) {
-          engineUpdates[s.key] = engineValues[s.key];
-        }
-      });
-    });
-    if (Object.keys(engineUpdates).length > 0) {
-      await api.updateSettings(engineUpdates, scope);
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
     }
-    if (!isGlobal && activeSaveId && storyStyle && initialStoryStyle &&
-        (storyStyle.perspective !== initialStoryStyle.perspective || storyStyle.tense !== initialStoryStyle.tense)) {
-      await api.setStoryStyle(activeSaveId, storyStyle);
-    }
-    if (!isGlobal) {
-      await onSaveModuleConfigs(modValues);
-    }
+    await persistCurrent(modValues);
   };
 
   const handleSave = async () => {
@@ -327,6 +422,7 @@ export default function SettingsModal({ isOpen, onClose, modules, moduleConfigs,
     }
     const updates = { 'llm.provider': newProvider, ...preset.models };
     setEngineValues(prev => ({ ...prev, ...updates }));
+    scheduleAutoSave();
   };
 
   const engineCategories = Object.entries(engineSettings);
@@ -361,7 +457,7 @@ export default function SettingsModal({ isOpen, onClose, modules, moduleConfigs,
                   <label className="text-sm font-medium text-gray-300">Perspective</label>
                   <select
                     value={storyStyle.perspective || ''}
-                    onChange={(e) => setStoryStyle((prev) => ({ ...prev, perspective: e.target.value }))}
+                    onChange={(e) => { setStoryStyle((prev) => ({ ...prev, perspective: e.target.value })); scheduleAutoSave(); }}
                     aria-label="Story perspective"
                     className="bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-gray-200 text-sm"
                   >
@@ -375,7 +471,7 @@ export default function SettingsModal({ isOpen, onClose, modules, moduleConfigs,
                   <label className="text-sm font-medium text-gray-300">Tense</label>
                   <select
                     value={storyStyle.tense || ''}
-                    onChange={(e) => setStoryStyle((prev) => ({ ...prev, tense: e.target.value }))}
+                    onChange={(e) => { setStoryStyle((prev) => ({ ...prev, tense: e.target.value })); scheduleAutoSave(); }}
                     aria-label="Story tense"
                     className="bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-gray-200 text-sm"
                   >
@@ -493,7 +589,13 @@ export default function SettingsModal({ isOpen, onClose, modules, moduleConfigs,
         </div>
 
         <div className="p-4 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-gray-700 bg-gray-900 sm:rounded-b-lg flex items-center justify-end gap-4">
-          {saveError && <div className="text-xs text-red-400 flex-1">{saveError}</div>}
+          {saveError ? (
+            <div className="text-xs text-red-400 flex-1">{saveError}</div>
+          ) : (
+            <div className="text-xs text-gray-500 flex-1">
+              {autoSaveState === 'saving' ? 'Saving…' : autoSaveState === 'saved' ? 'Changes saved automatically' : ''}
+            </div>
+          )}
           <button
             onClick={handleSave}
             className="min-h-11 px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded font-medium transition-colors"

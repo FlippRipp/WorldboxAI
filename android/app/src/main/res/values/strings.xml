@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WorldBox</string>
+    <string name="engine_channel_name">WorldBox Engine</string>
+    <string name="engine_channel_desc">Keeps WorldBox alive while you switch between apps</string>
+    <string name="engine_notif_title">WorldBox is running</string>
+    <string name="engine_notif_text">Tap to return to your story</string>
+    <string name="action_stop">Stop</string>
+</resources>

@@ -1,0 +1,306 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/rootContainer"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/wb_bg_dark"
+    android:fitsSystemWindows="true">
+
+    <!-- Full-screen WorldBox WebView -->
+    <WebView
+        android:id="@+id/webView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="invisible" />
+
+    <!-- Branded Dark Boot / OTA Update Loading Screen -->
+    <LinearLayout
+        android:id="@+id/loadingOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/bg_splash_gradient"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="28dp">
+
+        <Space
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <!-- Emblem with subtle purple halo -->
+        <FrameLayout
+            android:layout_width="116dp"
+            android:layout_height="116dp"
+            android:background="@drawable/bg_logo_halo"
+            android:padding="14dp">
+
+            <ImageView
+                android:id="@+id/splashLogo"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:contentDescription="@string/app_name"
+                android:scaleType="fitCenter"
+                android:src="@drawable/wb_splash_logo" />
+        </FrameLayout>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:letterSpacing="0.06"
+            android:text="WorldBox"
+            android:textColor="@color/wb_text_primary"
+            android:textSize="30sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Interactive AI Storytelling Engine"
+            android:textColor="@color/wb_text_secondary"
+            android:textSize="13sp" />
+
+        <!-- Live boot / update status + progress bar -->
+        <LinearLayout
+            android:id="@+id/progressSection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="36dp"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:paddingHorizontal="12dp">
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/progressBar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:indeterminate="true"
+                app:indicatorColor="@color/wb_purple_light"
+                app:trackColor="#33FFFFFF"
+                app:trackCornerRadius="4dp"
+                app:trackThickness="6dp" />
+
+            <TextView
+                android:id="@+id/statusTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:gravity="center"
+                android:text="Starting WorldBox…"
+                android:textColor="@color/wb_text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/statusDetail"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center"
+                android:text="Checking for updates on main"
+                android:textColor="@color/wb_text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <!-- Seamless Termux Migration Card (shown when Termux WorldBox detected or requested) -->
+        <LinearLayout
+            android:id="@+id/migrationCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="18dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/migrationTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Migrate from Termux"
+                android:textColor="@color/wb_purple_light"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/migrationSubtitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Enter the 6-digit code from Termux WorldBox → Settings → Backup &amp; App, or import a backup .zip."
+                android:textColor="@color/wb_text_secondary"
+                android:textSize="12sp" />
+
+            <EditText
+                android:id="@+id/migrationCodeInput"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="12dp"
+                android:background="@drawable/bg_card"
+                android:gravity="center"
+                android:hint="6-digit transfer code"
+                android:inputType="number"
+                android:letterSpacing="0.25"
+                android:maxLength="7"
+                android:paddingHorizontal="12dp"
+                android:textColor="@color/wb_text_primary"
+                android:textColorHint="@color/wb_text_muted"
+                android:textSize="18sp" />
+
+            <TextView
+                android:id="@+id/migrationError"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="@color/wb_red"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/btnMigrateLive"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:layout_marginTop="12dp"
+                android:backgroundTint="@color/wb_purple"
+                android:text="Migrate from Running Termux"
+                android:textAllCaps="false"
+                android:textColor="@color/wb_text_primary" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnMigrateZip"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:text="Import .zip"
+                    android:textAllCaps="false"
+                    android:textColor="@color/wb_text_primary"
+                    app:strokeColor="@color/wb_border" />
+
+                <Button
+                    android:id="@+id/btnMigrateSkip"
+                    style="@style/Widget.MaterialComponents.Button.TextButton"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:text="Start Fresh"
+                    android:textAllCaps="false"
+                    android:textColor="@color/wb_text_secondary" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- APK Self-Update Card (shown only when min_apk_version bumps) -->
+        <LinearLayout
+            android:id="@+id/apkUpdateCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="18dp"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="App Update Available"
+                android:textColor="@color/wb_purple_light"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/apkUpdateBody"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="A newer APK is required for the latest native dependencies."
+                android:textColor="@color/wb_text_secondary"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnDownloadApk"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:layout_marginTop="12dp"
+                android:backgroundTint="@color/wb_purple"
+                android:text="Download &amp; Install Update"
+                android:textAllCaps="false"
+                android:textColor="@color/wb_text_primary" />
+
+            <Button
+                android:id="@+id/btnSkipApkUpdate"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="4dp"
+                android:text="Continue with Current Version"
+                android:textAllCaps="false"
+                android:textColor="@color/wb_text_secondary" />
+        </LinearLayout>
+
+        <!-- Error / Retry Card -->
+        <LinearLayout
+            android:id="@+id/errorCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="18dp"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Couldn't Start WorldBox"
+                android:textColor="@color/wb_red"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/errorDetails"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:fontFamily="monospace"
+                android:maxLines="8"
+                android:textColor="@color/wb_text_secondary"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnRetry"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:layout_marginTop="12dp"
+                android:backgroundTint="@color/wb_purple"
+                android:text="Retry"
+                android:textAllCaps="false"
+                android:textColor="@color/wb_text_primary" />
+        </LinearLayout>
+
+        <Space
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <TextView
+            android:id="@+id/versionFooter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:text="WorldBox Android"
+            android:textColor="@color/wb_text_muted"
+            android:textSize="11sp" />
+    </LinearLayout>
+</FrameLayout>

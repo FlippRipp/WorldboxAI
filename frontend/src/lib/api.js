@@ -448,4 +448,20 @@ export const api = {
     if (!final) throw new ApiError(500, 'stream ended without a result');
     return final;
   },
+
+  // Portable backup & Termux-to-Android migration
+  getBackupInfo: () => request('/api/backup/info'),
+  createMigrationToken: () => request('/api/backup/migration-token', { method: 'POST' }),
+  importBackup: async (file) => {
+    const res = await fetch(`${API}/api/backup/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip' },
+      body: file,
+    });
+    if (!res.ok) {
+      const error = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, formatErrorDetail(error.detail, res.statusText), error);
+    }
+    return res.json();
+  },
 };

@@ -71,16 +71,53 @@ SUMMARY_TIERS = ("chapter", "act", "arc")
 _SUMMARY_TIER_RANK = {"arc": 0, "act": 1, "chapter": 2}
 
 
+def _py_vec_distance_l2(a, b):
+    """Pure-numpy fallback for sqlite-vec's vec_distance_l2(blob, blob).
+
+    Used on runtimes whose _sqlite3 module was compiled without
+    --enable-loadable-sqlite-extensions (notably Chaquopy on Android).
+    Reads the exact same little-endian float32 BLOB format so SQLite
+    databases remain 100% binary-compatible across desktop, Termux, and APK.
+    """
+    if a is None or b is None:
+        return None
+    import numpy as np
+
+    va = np.frombuffer(a, dtype="<f4")
+    vb = np.frombuffer(b, dtype="<f4")
+    if va.size == 0 or va.size != vb.size:
+        return None
+    diff = va - vb
+    return float(np.sqrt(np.dot(diff, diff)))
+
+
 def _connect(path: str) -> sqlite3.Connection:
-    """Open a sqlite connection with the sqlite-vec extension loaded.
+    """Open a sqlite connection with the sqlite-vec extension loaded (or a
+    numpy vec_distance_l2 fallback when extension loading is unavailable).
     check_same_thread=False: the engine is shared across event-loop threads in
     tests (TestClient spins a fresh portal thread per client); access is always
     sequential, never concurrent, so cross-thread use is safe."""
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.enable_load_extension(True)
-    sqlite_vec.load(conn)
-    conn.enable_load_extension(False)
+    loaded_native = False
+    if hasattr(conn, "enable_load_extension"):
+        try:
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            loaded_native = True
+        except Exception:
+            import sys
+            if hasattr(sys, "getandroidapilevel") or os.environ.get("WB_ANDROID"):
+                loaded_native = False
+            else:
+                raise
+        finally:
+            try:
+                conn.enable_load_extension(False)
+            except Exception:
+                pass
+    if not loaded_native:
+        conn.create_function("vec_distance_l2", 2, _py_vec_distance_l2, deterministic=True)
     return conn
 
 

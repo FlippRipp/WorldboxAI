@@ -186,8 +186,11 @@ def build_widget_bundle(
         hasher.update(f"{norm_path}:{mtime_ns}:{size}\n".encode("utf-8"))
     etag = f'"{hasher.hexdigest()[:20]}"'
 
-    # Check in-memory cache first, then content-addressed disk cache in tempdir
-    # so server restarts stay instant without re-spawning Node/Babel.
+    # Check in-memory cache first, then any build-time precompiled cache
+    # bundled with the app/OTA release (so Android never needs Node.js or
+    # in-browser Babel for built-in modules), then the content-addressed
+    # disk cache in tempdir.
+    bundled_cache_dir = os.environ.get("WB_JSX_CACHE_DIR") or os.path.join(base_dir, "jsx_cache")
     uncached: dict[str, str] = {}
     uncached_hashes: dict[str, str] = {}
     for norm_path, (file_real, mtime_ns, size, source, _) in discovered.items():
@@ -195,14 +198,21 @@ def build_widget_bundle(
         if mem_key in _COMPILED_CACHE:
             continue
         src_hash = hashlib.sha1(source.encode("utf-8")).hexdigest()
-        disk_file = os.path.join(_DISK_CACHE_DIR, f"{src_hash}.cjs")
-        if os.path.isfile(disk_file):
-            try:
-                with open(disk_file, "r", encoding="utf-8") as df:
-                    _COMPILED_CACHE[mem_key] = df.read()
+        hit = False
+        for cache_root in (bundled_cache_dir, _DISK_CACHE_DIR):
+            if not cache_root:
                 continue
-            except OSError:
-                pass
+            disk_file = os.path.join(cache_root, f"{src_hash}.cjs")
+            if os.path.isfile(disk_file):
+                try:
+                    with open(disk_file, "r", encoding="utf-8") as df:
+                        _COMPILED_CACHE[mem_key] = df.read()
+                    hit = True
+                    break
+                except OSError:
+                    pass
+        if hit:
+            continue
         uncached[norm_path] = source
         uncached_hashes[norm_path] = src_hash
 

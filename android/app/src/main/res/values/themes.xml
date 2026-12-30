@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.WorldBox" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/wb_bg_dark</item>
+        <item name="android:statusBarColor">@color/wb_bg_dark</item>
+        <item name="android:navigationBarColor">@color/wb_bg_dark</item>
+        <item name="colorPrimary">@color/wb_purple</item>
+        <item name="colorPrimaryVariant">@color/wb_purple</item>
+        <item name="colorAccent">@color/wb_purple_light</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
