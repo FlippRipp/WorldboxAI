@@ -29,8 +29,9 @@ export default function PromptPresetBar({
   onUpdateLinkedModels,
 }) {
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [createMode, setCreateMode] = useState('new');
   const [createName, setCreateName] = useState('');
-  const [createFromCurrent, setCreateFromCurrent] = useState(true);
+  const [createFromCurrent, setCreateFromCurrent] = useState(false);
   const [createLinkCurrent, setCreateLinkCurrent] = useState(false);
 
   const [showRenameModal, setShowRenameModal] = useState(false);
@@ -121,8 +122,17 @@ export default function PromptPresetBar({
   };
 
   const openCreate = () => {
-    const baseName = activePreset ? `${activePreset.name} Copy` : 'New Preset';
-    setCreateName(baseName);
+    setCreateMode('new');
+    setCreateName('');
+    setCreateFromCurrent(false);
+    setCreateLinkCurrent(false);
+    setShowCreateModal(true);
+  };
+
+  const openDuplicate = () => {
+    if (!activePreset) return;
+    setCreateMode('duplicate');
+    setCreateName(`${activePreset.name} Copy`);
     setCreateFromCurrent(true);
     setCreateLinkCurrent(false);
     setShowCreateModal(true);
@@ -134,7 +144,7 @@ export default function PromptPresetBar({
     if (!trimmed) return;
     await onCreatePreset({
       name: trimmed,
-      fromCurrent: createFromCurrent,
+      fromCurrent: createMode === 'duplicate' ? true : createFromCurrent,
       linkCurrentModel: createLinkCurrent,
     });
     setShowCreateModal(false);
@@ -240,15 +250,24 @@ export default function PromptPresetBar({
             })}
           </select>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={openCreate}
               disabled={busy}
               className="min-h-10 sm:min-h-8 px-2.5 py-1 text-xs font-medium bg-purple-700 hover:bg-purple-600 disabled:opacity-50 text-white rounded transition-colors"
-              title="Create a new preset (fresh or duplicated from current)"
+              title="Create a new prompt preset"
             >
               + New
+            </button>
+            <button
+              type="button"
+              onClick={openDuplicate}
+              disabled={busy}
+              className="min-h-10 sm:min-h-8 px-2.5 py-1 text-xs bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-gray-200 rounded transition-colors"
+              title="Duplicate the active preset (pipeline, continue prompt, and toggles)"
+            >
+              Duplicate
             </button>
             <button
               type="button"
@@ -295,11 +314,25 @@ export default function PromptPresetBar({
         </div>
       </div>
 
-      {/* Create Preset Modal */}
+      {/* Create / Duplicate Preset Modal */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-label="New prompt preset">
+        <div
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={createMode === 'duplicate' ? 'Duplicate prompt preset' : 'New prompt preset'}
+        >
           <form onSubmit={submitCreate} className="bg-gray-800 border border-gray-700 rounded-xl p-5 max-w-md w-full shadow-2xl space-y-4">
-            <h3 className="text-base font-semibold text-gray-100">New Prompt Preset</h3>
+            <div>
+              <h3 className="text-base font-semibold text-gray-100">
+                {createMode === 'duplicate' ? 'Duplicate Preset' : 'New Prompt Preset'}
+              </h3>
+              {createMode === 'duplicate' && (
+                <p className="text-xs text-gray-400 mt-1">
+                  Copies the current draft of <strong className="text-gray-200">{activePreset.name}</strong> (pipeline blocks, continue prompt, and toggles). Model links are not copied.
+                </p>
+              )}
+            </div>
             <div>
               <label htmlFor="new-preset-name" className="block text-xs text-gray-400 mb-1">Preset Name</label>
               <input
@@ -307,40 +340,45 @@ export default function PromptPresetBar({
                 type="text"
                 value={createName}
                 onChange={(e) => setCreateName(e.target.value)}
+                onFocus={(e) => {
+                  if (createMode === 'duplicate') e.target.select();
+                }}
                 placeholder="e.g. Claude Prose, Gemini Argon"
                 autoFocus
                 className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-gray-100 focus:border-purple-500 focus:outline-none"
               />
             </div>
 
-            <div className="space-y-2 text-sm">
-              <label className="flex items-start gap-2.5 cursor-pointer p-2 rounded border border-gray-700 bg-gray-900/60">
-                <input
-                  type="radio"
-                  name="create-source"
-                  checked={createFromCurrent}
-                  onChange={() => setCreateFromCurrent(true)}
-                  className="mt-1 accent-purple-500"
-                />
-                <span>
-                  <span className="block font-medium text-gray-200">Duplicate current draft</span>
-                  <span className="block text-xs text-gray-400">Copies the current pipeline blocks, continue prompt, and prompt toggles.</span>
-                </span>
-              </label>
-              <label className="flex items-start gap-2.5 cursor-pointer p-2 rounded border border-gray-700 bg-gray-900/60">
-                <input
-                  type="radio"
-                  name="create-source"
-                  checked={!createFromCurrent}
-                  onChange={() => setCreateFromCurrent(false)}
-                  className="mt-1 accent-purple-500"
-                />
-                <span>
-                  <span className="block font-medium text-gray-200">Start from system defaults</span>
-                  <span className="block text-xs text-gray-400">Fresh default pipeline, default continue prompt, and toggles off.</span>
-                </span>
-              </label>
-            </div>
+            {createMode !== 'duplicate' && (
+              <div className="space-y-2 text-sm">
+                <label className="flex items-start gap-2.5 cursor-pointer p-2 rounded border border-gray-700 bg-gray-900/60">
+                  <input
+                    type="radio"
+                    name="create-source"
+                    checked={!createFromCurrent}
+                    onChange={() => setCreateFromCurrent(false)}
+                    className="mt-1 accent-purple-500"
+                  />
+                  <span>
+                    <span className="block font-medium text-gray-200">Start from system defaults</span>
+                    <span className="block text-xs text-gray-400">Fresh default pipeline, default continue prompt, and toggles off.</span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2.5 cursor-pointer p-2 rounded border border-gray-700 bg-gray-900/60">
+                  <input
+                    type="radio"
+                    name="create-source"
+                    checked={createFromCurrent}
+                    onChange={() => setCreateFromCurrent(true)}
+                    className="mt-1 accent-purple-500"
+                  />
+                  <span>
+                    <span className="block font-medium text-gray-200">Duplicate current draft</span>
+                    <span className="block text-xs text-gray-400">Copies the current pipeline blocks, continue prompt, and prompt toggles.</span>
+                  </span>
+                </label>
+              </div>
+            )}
 
             {currentStorytellerModel && (
               <label className="flex items-start gap-2.5 text-xs text-gray-300 cursor-pointer">
@@ -361,7 +399,7 @@ export default function PromptPresetBar({
                 Cancel
               </button>
               <button type="submit" disabled={!createName.trim() || busy} className="px-4 py-2 text-sm rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white font-medium transition-colors">
-                Create Preset
+                {createMode === 'duplicate' ? 'Duplicate Preset' : 'Create Preset'}
               </button>
             </div>
           </form>
