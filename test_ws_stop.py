@@ -476,3 +476,208 @@ def test_ws_stop_rolls_back_memories_written_before_cancel(tmp_path, monkeypatch
     finally:
         server.engine.close_memory()
 
+
+def test_regenerate_opening_scene_and_swipe_variants(tmp_path, monkeypatch):
+    """Turn 0 (the opening scene) supports swipes and regeneration, preserves
+    start_preference across rerolls, and syncs Snapshots/turn_0.zip when
+    switching variants so later rollbacks land on the chosen opening."""
+    client, session_manager = make_client(tmp_path, monkeypatch)
+    session_manager.state["start_preference"] = "Start on the docks at midnight."
+
+    seen_calls = []
+
+    async def fake_generate_intro(state, streaming_callback=None):
+        seen_calls.append({
+            "action": state.get("prompt_generation_action"),
+            "start_preference": state.get("start_preference"),
+        })
+        text = f"Opening variant {len(seen_calls)}."
+        if streaming_callback is not None:
+            await streaming_callback(text)
+        return {"content": text, "reasoning": ""}
+
+    monkeypatch.setattr(server.engine, "generate_intro", fake_generate_intro)
+
+    try:
+        with client.websocket_connect("/ws/chat") as ws:
+            ws.send_json({"action": "intro"})
+            done0 = receive_until(ws, {"done", "error"})
+            assert done0["type"] == "done"
+            assert done0["state"]["turn"] == 0
+            assert done0["state"]["chat_messages"][0]["content"] == "Opening variant 1."
+            assert done0["state"]["swipes"] == {"turn": 0, "active": 0, "count": 1}
+
+            ws.send_json({"action": "regenerate"})
+            done1 = receive_until(ws, {"done", "error"})
+            assert done1["type"] == "done"
+            assert done1["state"]["turn"] == 0
+            assert len(done1["state"]["chat_messages"]) == 1
+            assert done1["state"]["chat_messages"][0]["content"] == "Opening variant 2."
+            assert done1["state"]["swipes"] == {"turn": 0, "active": 1, "count": 2}
+
+        assert seen_calls == [
+            {"action": None, "start_preference": "Start on the docks at midnight."},
+            {"action": "regenerate", "start_preference": "Start on the docks at midnight."},
+        ]
+
+        # Swipe back to variant 0 via REST.
+        resp = client.post("/api/session/swipe", json={"index": 0})
+        assert resp.status_code == 200
+        swiped = resp.json()["state"]
+        assert swiped["turn"] == 0
+        assert swiped["chat_messages"][0]["content"] == "Opening variant 1."
+        assert swiped["swipes"] == {"turn": 0, "active": 0, "count": 2}
+
+        # Play turn 1, then delete turn 1: rollback must land on the chosen
+        # opening variant 1 (not discarded variant 2) and keep turn 0 swipeable.
+        with client.websocket_connect("/ws/chat") as ws:
+            ws.send_json({"action": "turn", "text": "I step onto the pier."})
+            t1 = receive_until(ws, {"done", "error"})
+            assert t1["type"] == "done"
+            assert t1["state"]["turn"] == 1
+
+        del_resp = client.delete("/api/session/messages/2")
+        assert del_resp.status_code == 200
+        after_del = del_resp.json()["state"]
+        assert after_del["turn"] == 0
+        assert after_del["chat_messages"][0]["content"] == "Opening variant 1."
+        assert after_del["swipes"] == {"turn": 0, "active": 0, "count": 1}
+    finally:
+        server.engine.close_memory()
+
+
+def test_ws_stop_during_opening_regenerate_restores_opening(tmp_path, monkeypatch):
+    """Stopping a turn-0 regenerate must restore the previous opening variant
+    and its swipe metadata."""
+    client, session_manager = make_client(tmp_path, monkeypatch)
+
+    try:
+        with client.websocket_connect("/ws/chat") as ws:
+            ws.send_json({"action": "intro"})
+            done = receive_until(ws, {"done", "error"})
+            assert done["type"] == "done"
+            msgs_before = done["state"]["chat_messages"]
+            swipes_before = done["state"]["swipes"]
+            assert swipes_before == {"turn": 0, "active": 0, "count": 1}
+
+            async def slow_intro(state, streaming_callback=None):
+                await asyncio.sleep(30)
+                raise AssertionError("opening regenerate should have been cancelled")
+
+            monkeypatch.setattr(server.engine, "generate_intro", slow_intro)
+
+            ws.send_json({"action": "regenerate"})
+            ws.send_json({"action": "stop"})
+            stopped = receive_until(ws, {"turn_stopped", "done", "error"})
+            assert stopped["type"] == "turn_stopped"
+            assert stopped["state"]["turn"] == 0
+            assert stopped["state"]["chat_messages"] == msgs_before
+            assert stopped["state"]["swipes"] == swipes_before
+    finally:
+        server.engine.close_memory()
+
+
+def test_literal_scenario_opening_is_not_rerollable(tmp_path, monkeypatch):
+    """A verbatim scenario starting_prompt has no LLM generation and stays
+    non-rerollable (no swipes, regenerate returns regenerate_unavailable)."""
+    import json
+
+    client, session_manager = make_client(tmp_path, monkeypatch)
+    scenario = {"name": "Static", "starting_prompt": "Literal opening prose."}
+    scenario_dir = session_manager.data_dir / "saves" / session_manager.active_save_id / "Scenario"
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    with open(scenario_dir / "scenario.json", "w", encoding="utf-8") as f:
+        json.dump(scenario, f)
+    session_manager.state["scenario_data"] = dict(scenario)
+
+    try:
+        with client.websocket_connect("/ws/chat") as ws:
+            ws.send_json({"action": "intro"})
+            done = receive_until(ws, {"done", "error"})
+            assert done["type"] == "done"
+            assert done["state"]["chat_messages"][0]["content"] == "Literal opening prose."
+            assert done["state"]["swipes"] is None
+
+            ws.send_json({"action": "regenerate"})
+            err = receive_until(ws, {"error", "done"})
+            assert err["type"] == "error"
+            assert err["code"] == "regenerate_unavailable"
+    finally:
+        server.engine.close_memory()
+
+
+def test_modified_scenario_opening_rerolls_from_original_prompt(tmp_path, monkeypatch):
+    """When a scenario with a starting_prompt was modified on creation, rerolling
+    turn 0 keeps the rewritten scenario_description stable and rewrites the
+    opening fresh from original_starting_prompt."""
+    import json
+
+    client, session_manager = make_client(tmp_path, monkeypatch)
+    scenario = {
+        "name": "Modded",
+        "scenario_description": "A quiet harbor.",
+        "starting_prompt": "Sunlight warms the quay.",
+        "pending_modification_request": "Make it a midnight storm.",
+    }
+    scenario_dir = session_manager.data_dir / "saves" / session_manager.active_save_id / "Scenario"
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    with open(scenario_dir / "scenario.json", "w", encoding="utf-8") as f:
+        json.dump(scenario, f)
+    session_manager.state["scenario_data"] = dict(scenario)
+
+    desc_calls = []
+    opening_calls = []
+
+    async def fake_rewrite_desc(scenario_data, request_text, voice=None):
+        desc_calls.append(request_text)
+        updated = {k: v for k, v in scenario_data.items() if k != "pending_modification_request"}
+        updated["scenario_description"] = "A storm-lashed midnight harbor."
+        updated["modified_by_request"] = True
+        updated["applied_modification_request"] = request_text
+        return updated
+
+    async def fake_rewrite_opening(state, scenario_data, original_opening, request_text, streaming_callback=None, voice=None):
+        opening_calls.append({
+            "desc": scenario_data.get("scenario_description"),
+            "original_opening": original_opening,
+            "request_text": request_text,
+        })
+        text = f"Stormy opening #{len(opening_calls)}."
+        if streaming_callback is not None:
+            await streaming_callback(text)
+        return {"content": text, "reasoning": ""}
+
+    monkeypatch.setattr(server.engine, "_rewrite_scenario_description", fake_rewrite_desc)
+    monkeypatch.setattr(server.engine, "_rewrite_starting_prompt", fake_rewrite_opening)
+
+    try:
+        with client.websocket_connect("/ws/chat") as ws:
+            ws.send_json({"action": "intro"})
+            done0 = receive_until(ws, {"done", "error"})
+            assert done0["type"] == "done"
+            assert done0["state"]["chat_messages"][0]["content"] == "Stormy opening #1."
+            assert done0["state"]["swipes"] == {"turn": 0, "active": 0, "count": 1}
+
+            ws.send_json({"action": "regenerate"})
+            done1 = receive_until(ws, {"done", "error"})
+            assert done1["type"] == "done"
+            assert done1["state"]["chat_messages"][0]["content"] == "Stormy opening #2."
+            assert done1["state"]["swipes"] == {"turn": 0, "active": 1, "count": 2}
+
+        assert len(desc_calls) == 1
+        assert opening_calls == [
+            {
+                "desc": "A storm-lashed midnight harbor.",
+                "original_opening": "Sunlight warms the quay.",
+                "request_text": "Make it a midnight storm.",
+            },
+            {
+                "desc": "A storm-lashed midnight harbor.",
+                "original_opening": "Sunlight warms the quay.",
+                "request_text": "Make it a midnight storm.",
+            },
+        ]
+    finally:
+        server.engine.close_memory()
+
+

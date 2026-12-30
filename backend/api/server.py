@@ -2157,7 +2157,7 @@ async def select_swipe(request: SwipeRequest):
         # Keep the vector DB consistent with the rolled-back turn (the variant's
         # own turn-level memory, if any, is not separately restored — see plan).
         meta = session_manager.swipes_meta()
-        if meta and meta.get("turn"):
+        if meta and meta.get("turn") is not None:
             engine.set_memory_path(session_manager.get_memory_path())
             engine.rollback_memory(meta["turn"] - 1)
         return {"session": session_manager.get_status(), "state": state}
@@ -2729,6 +2729,64 @@ async def websocket_endpoint(websocket: WebSocket):
     print("WebSocket client connected.")
     chat_hub.attach(websocket)
 
+    async def _run_intro_generation(state: dict) -> dict:
+        state = await engine.initialize_module_data(state)
+        session_manager.state = state
+        await engine.ensure_memory()
+        engine.set_memory_path(session_manager.get_memory_path())
+        _init_world_index_for_save(session_manager.active_save_id)
+        intro_result = await engine.generate_intro(
+            state,
+            streaming_callback=_stream_token,
+        )
+        intro_text = intro_result["content"]
+        intro_reasoning = intro_result.get("reasoning", "")
+        ai_message = {"role": "ai", "content": intro_text}
+        if intro_reasoning:
+            ai_message["reasoning"] = intro_reasoning
+        ai_message["meta"] = session_manager.build_message_meta(
+            intro_result.get("model"), intro_result.get("usage")
+        )
+        state["history"] = [intro_text]
+        state["chat_messages"] = [ai_message]
+        # The narration is final — finalize it on the client now, the
+        # same way a normal turn does, so the opening renders while
+        # the post-storyteller passes below run.
+        await _stream_message_complete(intro_text, intro_reasoning)
+        # One-shot post-opening pass: modules may extend state now
+        # that the opening message exists (wb_worldgen reveals the
+        # map locations the character would already know about).
+        # Runs before save_turn so turn 0 persists the result.
+        state = await engine.run_intro_complete_hooks(state)
+        # The opening feeds the same post-storyteller phases as every
+        # later turn (reader extraction + on_mutate_state, librarian
+        # memory + on_librarian), so NPCs, time, and memories from the
+        # opening scene exist before the first player turn.
+        # Best-effort: the opening must still save if the pass fails.
+        try:
+            state = await engine.run_post_intro_pipeline(state)
+        except Exception as exc:
+            print(f"Post-intro pipeline failed: {exc}")
+        state["prompt_generation_action"] = None
+        session_manager.state = state
+        session_manager.save_manager.save_turn(
+            session_manager.active_save_id, state, 0
+        )
+        # The engine may have rewritten the scenario to satisfy a
+        # modification request; the workspace copy is what save-load
+        # restores scenario_data from, so it must reflect the rewrite.
+        scenario_data = state.get("scenario_data")
+        if isinstance(scenario_data, dict) and scenario_data.get("modified_by_request"):
+            scenario_file = (
+                session_manager.data_dir / "saves" / session_manager.active_save_id
+                / "Scenario" / "scenario.json"
+            )
+            if scenario_file.parent.exists():
+                import json as _json
+                with open(scenario_file, "w", encoding="utf-8") as f:
+                    _json.dump(scenario_data, f, indent=2, ensure_ascii=False)
+        return state
+
     async def handle_intro(quiet: bool = False):
         state = session_manager.state
         if len(state.get("history", [])) == 0:
@@ -2744,60 +2802,10 @@ async def websocket_endpoint(websocket: WebSocket):
             # resume and branch, that made those NPC checks run in the
             # background on each open, burning tokens for nothing. The hooks
             # still run normally inside a real turn (gather_context_node).
-            state = await engine.initialize_module_data(state)
-            session_manager.state = state
-            await engine.ensure_memory()
-            engine.set_memory_path(session_manager.get_memory_path())
-            _init_world_index_for_save(session_manager.active_save_id)
+            session_manager.save_pre_intro_snapshot()
             try:
-                intro_result = await engine.generate_intro(
-                    state,
-                    streaming_callback=_stream_token,
-                )
-                intro_text = intro_result["content"]
-                intro_reasoning = intro_result.get("reasoning", "")
-                ai_message = {"role": "ai", "content": intro_text}
-                if intro_reasoning:
-                    ai_message["reasoning"] = intro_reasoning
-                ai_message["meta"] = session_manager.build_message_meta(
-                    intro_result.get("model"), intro_result.get("usage")
-                )
-                state["history"] = [intro_text]
-                state["chat_messages"] = [ai_message]
-                # The narration is final — finalize it on the client now, the
-                # same way a normal turn does, so the opening renders while
-                # the post-storyteller passes below run.
-                await _stream_message_complete(intro_text, intro_reasoning)
-                # One-shot post-opening pass: modules may extend state now
-                # that the opening message exists (wb_worldgen reveals the
-                # map locations the character would already know about).
-                # Runs before save_turn so turn 0 persists the result.
-                state = await engine.run_intro_complete_hooks(state)
-                # The opening feeds the same post-storyteller phases as every
-                # later turn (reader extraction + on_mutate_state, librarian
-                # memory + on_librarian), so NPCs, time, and memories from the
-                # opening scene exist before the first player turn.
-                # Best-effort: the opening must still save if the pass fails.
-                try:
-                    state = await engine.run_post_intro_pipeline(state)
-                except Exception as exc:
-                    print(f"Post-intro pipeline failed: {exc}")
-                session_manager.save_manager.save_turn(
-                    session_manager.active_save_id, state, 0
-                )
-                # The engine may have rewritten the scenario to satisfy a
-                # modification request; the workspace copy is what save-load
-                # restores scenario_data from, so it must reflect the rewrite.
-                scenario_data = state.get("scenario_data")
-                if isinstance(scenario_data, dict) and scenario_data.get("modified_by_request"):
-                    scenario_file = (
-                        session_manager.data_dir / "saves" / session_manager.active_save_id
-                        / "Scenario" / "scenario.json"
-                    )
-                    if scenario_file.parent.exists():
-                        import json as _json
-                        with open(scenario_file, "w", encoding="utf-8") as f:
-                            _json.dump(scenario_data, f, indent=2, ensure_ascii=False)
+                state = await _run_intro_generation(state)
+                session_manager.begin_turn_swipes()
             except Exception as exc:
                 print(f"Error generating intro: {exc}")
                 await chat_hub.send_or_queue({
@@ -2848,7 +2856,8 @@ async def websocket_endpoint(websocket: WebSocket):
             print(f"Failed to restore active swipe after aborted regenerate: {exc}")
 
     async def handle_regenerate():
-        # Re-run the most recent turn, keeping each generation as a swipe.
+        # Re-run the most recent turn (including turn 0, the opening scene),
+        # keeping each generation as a swipe.
         try:
             regen_turn = session_manager.prepare_regenerate()
         except (ValueError, FileNotFoundError) as exc:
@@ -2865,12 +2874,16 @@ async def websocket_endpoint(websocket: WebSocket):
         try:
             engine.set_memory_path(session_manager.get_memory_path())
             engine.rollback_memory(regen_turn - 1)
-            if engine.memory_db_path:
-                await engine.ensure_memory()
-            _init_world_index_for_save(session_manager.active_save_id)
-            await engine.dispatch_turn_start(session_manager.state)
-            final_state = await engine.app.ainvoke(session_manager.state)
-            active_state = session_manager.save_completed_turn(final_state, user_text=regen_input)
+            if regen_turn == 0:
+                await engine.dispatch_turn_start(session_manager.state)
+                active_state = await _run_intro_generation(session_manager.state)
+            else:
+                if engine.memory_db_path:
+                    await engine.ensure_memory()
+                _init_world_index_for_save(session_manager.active_save_id)
+                await engine.dispatch_turn_start(session_manager.state)
+                final_state = await engine.app.ainvoke(session_manager.state)
+                active_state = session_manager.save_completed_turn(final_state, user_text=regen_input)
             session_manager.add_regenerated_swipe()
             active_state["swipes"] = session_manager.swipes_meta()
             await engine.dispatch_turn_stopped(active_state, "completed")

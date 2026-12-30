@@ -279,6 +279,8 @@ class GameSessionManager:
             "sticky_world_entries": metadata.get("sticky_world_entries", {}),
             "story_style": metadata.get("story_style") or {},
         }
+        if metadata.get("start_preference"):
+            state["start_preference"] = metadata["start_preference"]
 
         world_data = saved_state.get("world_data")
         if world_data:
@@ -513,26 +515,63 @@ class GameSessionManager:
             return msgs[-2].get("content", "")
         return ""
 
+    def save_pre_intro_snapshot(self):
+        """Capture the pre-opening workspace so turn 0 (the opening scene) can
+        be regenerated and swiped just like later turns."""
+        if not self.active_save_id:
+            return
+        start_pref = (self.state.get("start_preference") or "").strip()
+        if start_pref:
+            self.save_manager.update_metadata(self.active_save_id, {"start_preference": start_pref})
+        self.save_manager.save_pre_intro_snapshot(self.active_save_id)
+
+    def can_regenerate_opening(self) -> bool:
+        """True when the current save's opening scene (turn 0) can be swiped
+        and regenerated: requires a pre-intro baseline snapshot and excludes
+        verbatim literal scenario openings (which have no LLM generation)."""
+        if not self.active_save_id:
+            return False
+        if not self.save_manager.has_pre_intro_snapshot(self.active_save_id):
+            return False
+        scenario_data = self.state.get("scenario_data")
+        if isinstance(scenario_data, dict):
+            has_literal_opening = bool((scenario_data.get("starting_prompt") or "").strip())
+            if has_literal_opening and not scenario_data.get("modified_by_request"):
+                return False
+        return True
+
     def begin_turn_swipes(self):
-        """After a normal completed turn, start a fresh swipe set (v0 = this gen)."""
+        """After a completed turn (including an eligible opening scene), start
+        a fresh swipe set (v0 = this gen)."""
         if not self.active_save_id:
             return
         turn = self.state.get("turn", 0)
-        if turn <= 0:
-            return  # opening scene is not swipeable
+        if turn < 0:
+            return
+        if turn == 0 and not self.can_regenerate_opening():
+            return
         self.save_manager.reset_swipes(self.active_save_id, turn, self._last_turn_input())
 
     def prepare_regenerate(self) -> int:
-        """Roll the workspace back to before the last turn and re-seat its user
-        input so the pipeline can produce a fresh generation. Returns the turn
-        number being regenerated (caller rolls back memory to turn-1)."""
+        """Roll the workspace back to before the last turn (or before the
+        opening scene for turn 0) and re-seat its user input so the pipeline
+        can produce a fresh generation. Returns the turn number being
+        regenerated (caller rolls back memory to turn-1)."""
         self._require_active_save()
         manifest = self.save_manager.load_swipe_manifest(self.active_save_id)
         if not manifest:
             raise ValueError("There is no turn available to regenerate.")
         turn = manifest["turn"]
-        if turn <= 0:
-            raise ValueError("The opening scene cannot be regenerated.")
+        if turn < 0:
+            raise ValueError("There is no turn available to regenerate.")
+        if turn == 0:
+            if not self.can_regenerate_opening():
+                raise ValueError("The opening scene cannot be regenerated.")
+            self.save_manager.restore_pre_intro_snapshot(self.active_save_id)
+            self.state = self.load_active_state()
+            self.state["input_text"] = ""
+            self.state["prompt_generation_action"] = "regenerate"
+            return 0
         self.save_manager.restore_turn_snapshot(self.active_save_id, turn - 1)
         self.state = self.load_active_state()
         self.set_input(manifest.get("user_input", ""))
@@ -636,7 +675,7 @@ class GameSessionManager:
             self.save_manager.clear_swipes(self.active_save_id)
             self.save_manager.save_turn(self.active_save_id, self.state, turn)
         # Re-seat a swipe set for the now-current last turn so its regenerate /
-        # swipe controls stay available (no-op for the opening scene).
+        # swipe controls stay available (including eligible opening scenes).
         self.begin_turn_swipes()
         self.state["swipes"] = self.swipes_meta()
         return self.state

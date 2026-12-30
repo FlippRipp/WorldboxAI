@@ -234,7 +234,7 @@ class SaveManager:
                     metadata = {}
         metadata["turn"] = turn_number
         metadata["last_played"] = datetime.now(timezone.utc).isoformat()
-        for key in ("world_id", "player_location_node_id", "player_location_region", "player_location_map_id", "revealed_node_ids", "sticky_world_entries"):
+        for key in ("world_id", "player_location_node_id", "player_location_region", "player_location_map_id", "revealed_node_ids", "sticky_world_entries", "start_preference"):
             if key in state and state[key] not in (None, ""):
                 metadata[key] = state[key]
         with open(metadata_path, "w", encoding="utf-8") as f:
@@ -591,14 +591,14 @@ class SaveManager:
             zipf.extractall(save_path)
         if 'Core/nsfw.json' not in names:
             (save_path / 'Core' / 'nsfw.json').unlink(missing_ok=True)
-        # Preserve non-turn identity keys (display_name, lorebook_ids, world_id)
-        # across variant switches, matching _extract_turn_snapshot.
+        # Preserve non-turn identity keys (display_name, lorebook_ids, world_id,
+        # start_preference) across variant switches, matching _extract_turn_snapshot.
         if meta_path.exists() and live_meta:
             try:
                 with open(meta_path, "r", encoding="utf-8") as f:
                     restored_meta = json.load(f)
                 changed = False
-                for id_key in ("display_name", "lorebook_ids", "world_id"):
+                for id_key in ("display_name", "lorebook_ids", "world_id", "start_preference"):
                     if id_key in live_meta and live_meta[id_key] != restored_meta.get(id_key):
                         restored_meta[id_key] = live_meta[id_key]
                         changed = True
@@ -642,16 +642,52 @@ class SaveManager:
         variant = self._swipes_dir(save_id) / f"v{index}.zip"
         if not variant.exists():
             raise FileNotFoundError(f"Swipe variant {index} not found.")
-        if manifest.get("turn"):
+        if manifest.get("turn") is not None:
             from backend.engine.memory import MemoryManager
             MemoryManager.rollback_at_path(
                 str(self.saves_dir / save_id / "vector_index"), manifest["turn"] - 1
             )
         self._restore_full_workspace(save_id, variant)
         self._prune_orphaned_npc_memories_in_workspace(self.saves_dir / save_id)
+        if manifest.get("turn") is not None:
+            self._create_snapshot(save_id, manifest["turn"])
         manifest["active"] = index
         self._write_swipe_manifest(save_id, manifest)
+        self._pack_save(save_id)
         return manifest
+
+    def _pre_intro_snapshot_path(self, save_id: str) -> Path:
+        return self.saves_dir / save_id / "Snapshots" / "pre_intro.zip"
+
+    def has_pre_intro_snapshot(self, save_id: str) -> bool:
+        return self._pre_intro_snapshot_path(save_id).exists()
+
+    def save_pre_intro_snapshot(self, save_id: str):
+        """Snapshot the workspace before the opening scene (turn 0) is
+        generated, so turn 0 can be regenerated cleanly without losing the
+        initial player/module/location setup."""
+        save_path = self.saves_dir / save_id
+        if not save_path.exists():
+            raise FileNotFoundError(f"Save workspace for '{save_id}' not found.")
+        self._zip_full_workspace(save_id, self._pre_intro_snapshot_path(save_id))
+        self._pack_save(save_id)
+
+    def restore_pre_intro_snapshot(self, save_id: str) -> dict:
+        """Roll the workspace back to the pre-opening baseline so turn 0 can be
+        regenerated. Unlike `undo_turn`, this preserves the swipe set and keeps
+        identity keys (world_id, display_name, lorebook links, start_preference)."""
+        save_path = self.saves_dir / save_id
+        snap_path = self._pre_intro_snapshot_path(save_id)
+        if not snap_path.exists():
+            raise FileNotFoundError("Pre-intro snapshot not found.")
+        for f in (save_path / "Characters").glob("*.json"): f.unlink()
+        for f in (save_path / "Module_States").glob("*.json"): f.unlink()
+        meta = self._extract_turn_snapshot(save_path, snap_path)
+        meta["turn"] = 0
+        with open(save_path / "Core" / "metadata.json", "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        self._pack_save(save_id)
+        return self.load_save(save_id)
 
     def restore_turn_snapshot(self, save_id: str, target_turn: int) -> dict:
         """Roll the workspace back to the END of `target_turn` as a base for

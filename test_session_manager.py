@@ -325,6 +325,51 @@ def test_session_manager_refuses_turns_without_active_save():
     shutil.rmtree(data_dir)
 
 
+def test_opening_regenerate_restores_pre_intro_fog_and_rejects_legacy_saves(tmp_path):
+    """Turn-0 regenerate rolls revealed_node_ids back to the pre-intro baseline
+    while preserving start_preference; legacy turn-0 saves lacking pre_intro.zip
+    stay non-rerollable."""
+    session = GameSessionManager(str(tmp_path / "data"))
+    session.create_save(
+        "fresh_story",
+        world_id="world_1",
+        player_location_node_id="n_village",
+        player_location_map_id="m_root",
+        player_location_region="Vale",
+        revealed_node_ids=["n_village"],
+    )
+    session.state["start_preference"] = "Wake up in the tavern."
+    session.save_pre_intro_snapshot()
+
+    # Simulate opening scene + on_intro_complete revealing extra known nodes.
+    session.state["chat_messages"] = [{"role": "ai", "content": "Opening v0."}]
+    session.state["history"] = ["Opening v0."]
+    session.state["turn"] = 0
+    session.state["revealed_node_ids"] = ["n_village", "n_market", "n_tower"]
+    session.save_manager.save_turn("fresh_story", session.state, 0)
+    session.begin_turn_swipes()
+
+    assert session.swipes_meta() == {"turn": 0, "active": 0, "count": 1}
+    assert session.prepare_regenerate() == 0
+    assert session.state["prompt_generation_action"] == "regenerate"
+    assert session.state["revealed_node_ids"] == ["n_village"]
+    assert session.state["history"] == []
+    assert session.state["chat_messages"] == []
+    assert session.state["start_preference"] == "Wake up in the tavern."
+
+    # Legacy save at turn 0 with no pre_intro.zip: swipes stay None and
+    # prepare_regenerate raises ValueError.
+    session.create_save("legacy_story")
+    session.state["chat_messages"] = [{"role": "ai", "content": "Old intro."}]
+    session.state["history"] = ["Old intro."]
+    session.state["turn"] = 0
+    session.save_manager.save_turn("legacy_story", session.state, 0)
+    session.begin_turn_swipes()
+    assert session.swipes_meta() is None
+    with pytest.raises(ValueError):
+        session.prepare_regenerate()
+
+
 if __name__ == "__main__":
     test_session_manager_persists_active_state()
     test_session_manager_save_lifecycle()

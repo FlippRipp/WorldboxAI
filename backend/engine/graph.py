@@ -685,7 +685,7 @@ class EngineGraph:
 
         compile_state = dict(state)
         compile_state["input_text"] = ""
-        compile_state["prompt_generation_action"] = "normal"
+        compile_state["prompt_generation_action"] = state.get("prompt_generation_action") or "normal"
         compile_state["story_style"] = effective_style
         compile_state["current_context"] = compile_context
         compile_state["lore_depth_injections"] = (
@@ -752,6 +752,10 @@ class EngineGraph:
                 state["scenario_data"] = scenario_data
                 original_opening = (scenario_data.get("starting_prompt") or "").strip()
                 if original_opening:
+                    # Keep the original literal opening so rerolling turn 0 can
+                    # rewrite cleanly from the source opening without re-running
+                    # the scenario description rewrite.
+                    scenario_data["original_starting_prompt"] = original_opening
                     result = await self._rewrite_starting_prompt(
                         state, scenario_data, original_opening, pending_request, streaming_callback,
                         voice=voice,
@@ -762,6 +766,23 @@ class EngineGraph:
                     return result
                 # No literal opening: fall through to the generated intro, which
                 # picks up the modified description below.
+            elif (
+                state.get("prompt_generation_action") == "regenerate"
+                and scenario_data.get("modified_by_request")
+            ):
+                # Rerolling a modified scenario's opening: keep the rewritten
+                # scenario_description stable and regenerate only the opening.
+                original_opening = (scenario_data.get("original_starting_prompt") or "").strip()
+                applied_request = (scenario_data.get("applied_modification_request") or "").strip()
+                if original_opening and applied_request:
+                    result = await self._rewrite_starting_prompt(
+                        state, scenario_data, original_opening, applied_request, streaming_callback,
+                        voice=voice,
+                    )
+                    scenario_data["starting_prompt"] = result["content"]
+                    return result
+                # Otherwise fall through to the generated intro using the
+                # rewritten scenario_description.
             else:
                 starting_prompt = (scenario_data.get("starting_prompt") or "").strip()
                 if starting_prompt:
