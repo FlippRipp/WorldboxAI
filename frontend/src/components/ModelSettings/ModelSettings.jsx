@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../../lib/api';
+import { parseFallbackModels, toggleFallbackModel } from '../../lib/modelSearch';
 import JevSettings from './JevSettings';
+import ModelPicker, { ModelPickerModal } from './ModelPicker';
 import OpenRouterProviderSelect from './OpenRouterProviderSelect';
 
 const SELECT_CLASS = "w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-gray-200 text-sm focus:border-purple-500 focus:outline-none";
@@ -145,6 +147,7 @@ export default function ModelSettings({ onBack, embedded = false }) {
   const [cacheDynamicBottom, setCacheDynamicBottom] = useState(false);
   const [cacheDynamicSaving, setCacheDynamicSaving] = useState(false);
   const [switchedPresetNotice, setSwitchedPresetNotice] = useState(null);
+  const [fallbackPickerOpen, setFallbackPickerOpen] = useState(false);
   const endpointRequests = useRef(new Map());
 
   const fetchUpstreamProviders = useCallback((model, refresh = false) => {
@@ -336,6 +339,13 @@ export default function ModelSettings({ onBack, embedded = false }) {
 
   const handleFieldChange = useCallback((key, value) => {
     setConfig((prev) => ({ ...prev, [key]: value }));
+  }, []);
+
+  const handleToggleFallbackModel = useCallback((key, modelId) => {
+    setConfig((prev) => ({
+      ...prev,
+      [key]: toggleFallbackModel(prev[key] || '', modelId),
+    }));
   }, []);
 
   const handleOrProviderChange = useCallback((orProviderKey, provider) => {
@@ -603,13 +613,36 @@ export default function ModelSettings({ onBack, embedded = false }) {
                             className="mb-2"
                           />
                         )}
-                        <input
-                          type="text"
-                          aria-label={slot.label}
-                          value={curVal}
-                          onChange={(e) => handleFieldChange(slot.key, e.target.value)}
-                          className={`${SELECT_CLASS} font-mono`}
-                          placeholder="model1, model2, ..."
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            aria-label={slot.label}
+                            value={curVal}
+                            onChange={(e) => handleFieldChange(slot.key, e.target.value)}
+                            className={`flex-1 min-w-0 ${SELECT_CLASS} font-mono`}
+                            placeholder="model1, model2, ..."
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setFallbackPickerOpen(true)}
+                            aria-label={`Search and pick ${slot.label}`}
+                            className="shrink-0 min-h-[38px] px-3 py-2 bg-gray-700 hover:bg-gray-600 rounded text-xs font-medium text-gray-100 transition-colors flex items-center gap-1.5"
+                          >
+                            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-4.35-4.35m0 0A7.5 7.5 0 105.25 5.25a7.5 7.5 0 0011.4 11.4z" />
+                            </svg>
+                            <span>Pick</span>
+                          </button>
+                        </div>
+                        <ModelPickerModal
+                          open={fallbackPickerOpen}
+                          onClose={() => setFallbackPickerOpen(false)}
+                          title={slot.label}
+                          models={slotModels}
+                          selectedIds={parseFallbackModels(curVal)}
+                          onSelect={(modelId) => handleToggleFallbackModel(slot.key, modelId)}
+                          loading={loadingModels}
+                          multi
                         />
                       </div>
                     );
@@ -619,19 +652,14 @@ export default function ModelSettings({ onBack, embedded = false }) {
                       <label className="text-sm text-gray-300">{slot.label}</label>
                       {fdef.description && <p className="text-xs text-gray-500 mb-1">{fdef.description}</p>}
                       <div className="flex flex-col sm:flex-row items-start gap-2">
-                        <select
-                          aria-label={slot.label}
+                        <ModelPicker
+                          label={slot.label}
+                          models={slotModels}
                           value={curVal}
-                          onChange={(e) => handleFieldChange(slot.key, e.target.value)}
-                          className={`sm:flex-1 min-w-0 ${SELECT_CLASS} font-mono`}
-                        >
-                          <option value="">Select a model...</option>
-                          {slotModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.id}
-                            </option>
-                          ))}
-                        </select>
+                          loading={loadingModels}
+                          onChange={(nextVal) => handleFieldChange(slot.key, nextVal)}
+                          className="w-full sm:flex-1 min-w-0"
+                        />
                         {supportsUpstreamRouting && (
                           <OpenRouterProviderSelect
                             label={`${slot.label} provider`}

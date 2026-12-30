@@ -279,3 +279,47 @@ def test_api_returns_nanogpt_endpoints_and_rejects_unsupported_provider(tmp_path
 
     unsupported = client.get("/api/providers/gemini/endpoints", params={"model": "gemini/gemini-2.5-flash"})
     assert unsupported.status_code == 404
+
+
+def test_fetch_models_preserves_display_names_for_router_providers(tmp_path, monkeypatch):
+    def handler(request):
+        if request.url.host == "api.nano-gpt.com" and request.url.path == "/api/v1/models":
+            return httpx.Response(200, json={"data": [
+                {"id": "astorias/kimi-k3.1-pro-uncensored", "name": "Kimi K3.1 Pro Uncensored (Astorias)"},
+                {"id": "TEE/kimi-k3.1-pro-uncensored", "name": "Phala: Kimi K3.1 Pro Uncensored"},
+                {"id": "plain/model", "name": "plain/model"},
+            ]})
+        if request.url.host == "api.nano-gpt.com" and request.url.path == "/api/v1/embedding-models":
+            return httpx.Response(200, json={"data": [
+                {"id": "text-embedding-3-small", "name": "OpenAI Embedding 3 Small"},
+            ]})
+        if request.url.host == "openrouter.ai" and request.url.path == "/api/v1/models":
+            return httpx.Response(200, json={"data": [
+                {"id": "moonshotai/kimi-k3.1-pro", "name": "Moonshot: Kimi K3.1 Pro", "architecture": {"output_modalities": ["text"]}},
+            ]})
+        return httpx.Response(404)
+
+    mock_openrouter(monkeypatch, handler)
+    manager = ProviderManager(str(tmp_path))
+    manager.save_config("nanogpt", {"api_key": "ng-key"})
+    manager.save_config("openrouter", {"api_key": "or-key"})
+
+    ng_result = asyncio.run(manager.fetch_models("nanogpt"))
+    assert ng_result == {
+        "models": [
+            {"id": "astorias/kimi-k3.1-pro-uncensored", "is_embedding": False, "provider": None, "name": "Kimi K3.1 Pro Uncensored (Astorias)"},
+            {"id": "plain/model", "is_embedding": False, "provider": None},
+            {"id": "TEE/kimi-k3.1-pro-uncensored", "is_embedding": False, "provider": None, "name": "Phala: Kimi K3.1 Pro Uncensored"},
+            {"id": "text-embedding-3-small", "is_embedding": True, "provider": None, "name": "OpenAI Embedding 3 Small"},
+        ],
+        "error": None,
+    }
+
+    or_result = asyncio.run(manager.fetch_models("openrouter"))
+    assert or_result == {
+        "models": [
+            {"id": "moonshotai/kimi-k3.1-pro", "is_embedding": False, "provider": None, "name": "Moonshot: Kimi K3.1 Pro"},
+        ],
+        "error": None,
+    }
+

@@ -250,7 +250,11 @@ class ProviderManager:
                         output_modalities = arch.get("output_modalities", [])
                         is_emb = "embeddings" in output_modalities or "embed" in mid.lower()
                         # Model ID prefixes identify authors, not hosting providers.
-                        raw_models.append({"id": mid, "is_embedding": is_emb, "provider": None})
+                        entry = {"id": mid, "is_embedding": is_emb, "provider": None}
+                        name = m.get("name")
+                        if isinstance(name, str) and name.strip() and name.strip() != mid:
+                            entry["name"] = name.strip()
+                        raw_models.append(entry)
                     models = sorted(raw_models, key=lambda x: x["id"].lower())
             elif method == "nanogpt":
                 import httpx
@@ -273,7 +277,11 @@ class ProviderManager:
                         if mid:
                             is_emb = "embed" in mid.lower()
                             # Model ID prefixes identify authors, not hosting providers.
-                            seen[mid] = {"id": mid, "is_embedding": is_emb, "provider": None}
+                            entry = {"id": mid, "is_embedding": is_emb, "provider": None}
+                            name = m.get("name")
+                            if isinstance(name, str) and name.strip() and name.strip() != mid:
+                                entry["name"] = name.strip()
+                            seen[mid] = entry
                     if not isinstance(emb_resp, Exception) and emb_resp.is_success:
                         emb_data = emb_resp.json()
                         emb_items = (
@@ -285,7 +293,11 @@ class ProviderManager:
                         for m in emb_items:
                             mid = (m.get("id") or m.get("model") or "") if isinstance(m, dict) else ""
                             if mid:
-                                seen[mid] = {"id": mid, "is_embedding": True, "provider": None}
+                                entry = {"id": mid, "is_embedding": True, "provider": None}
+                                name = m.get("name")
+                                if isinstance(name, str) and name.strip() and name.strip() != mid:
+                                    entry["name"] = name.strip()
+                                seen[mid] = entry
                     models = sorted(seen.values(), key=lambda x: x["id"].lower())
             elif method == "gemini":
                 litellm.api_key = api_key
