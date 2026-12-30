@@ -3399,6 +3399,7 @@ from backend.engine.backup_manager import (
     BackupError,
     MigrationTokenStore,
     create_backup_archive,
+    fetch_github_changelog,
     restore_backup_archive,
     summarize_user_data,
 )
@@ -3406,6 +3407,20 @@ from starlette.background import BackgroundTask as _BackgroundTask
 
 _migration_tokens = MigrationTokenStore(ttl_seconds=300)
 _backend_env_path = os.path.join(os.path.dirname(__file__), "..", ".env")
+
+
+@app.get("/api/changelog")
+async def get_update_changelog(
+    from_commit: Optional[str] = Query(None),
+    to_commit: Optional[str] = Query(None),
+    limit: int = Query(12),
+):
+    effective_to = to_commit or os.environ.get("WB_OTA_COMMIT") or "main"
+    return await fetch_github_changelog(
+        from_commit=from_commit,
+        to_commit=effective_to,
+        limit=limit,
+    )
 
 
 @app.get("/api/backup/info")

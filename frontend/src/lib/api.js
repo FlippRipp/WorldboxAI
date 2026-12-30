@@ -449,7 +449,15 @@ export const api = {
     return final;
   },
 
-  // Portable backup & Termux-to-Android migration
+  // Portable backup, changelog & Termux-to-Android migration
+  getChangelog: ({ fromCommit, toCommit, limit } = {}) => {
+    const params = new URLSearchParams();
+    if (fromCommit) params.set('from_commit', fromCommit);
+    if (toCommit) params.set('to_commit', toCommit);
+    if (limit) params.set('limit', String(limit));
+    const qs = params.toString();
+    return request(`/api/changelog${qs ? `?${qs}` : ''}`);
+  },
   getBackupInfo: () => request('/api/backup/info'),
   createMigrationToken: () => request('/api/backup/migration-token', { method: 'POST' }),
   importBackup: async (file) => {

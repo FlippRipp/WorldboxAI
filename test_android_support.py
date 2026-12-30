@@ -281,3 +281,77 @@ def test_backup_archive_transfers_custom_modules(tmp_path):
     assert "my_magic_mod" in reg.loaded_modules
     assert reg.is_installed("my_magic_mod") is True
 
+
+def test_fetch_github_changelog_compare_and_offline_fallback(monkeypatch):
+    import asyncio
+    import httpx
+    from backend.engine.backup_manager import fetch_github_changelog
+
+    class _FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, response=None, exc=None):
+            self._response = response
+            self._exc = exc
+            self.last_url = None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            self.last_url = url
+            if self._exc:
+                raise self._exc
+            return self._response
+
+    fake_compare = _FakeClient(
+        response=_FakeResp(
+            200,
+            {
+                "total_commits": 2,
+                "commits": [
+                    {
+                        "sha": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "commit": {
+                            "message": "First change\n\nDetails line",
+                            "author": {"name": "Filip", "date": "2026-12-30T10:00:00Z"},
+                        },
+                    },
+                    {
+                        "sha": "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "commit": {
+                            "message": "Second change",
+                            "author": {"name": "Filip", "date": "2026-12-30T11:00:00Z"},
+                        },
+                    },
+                ],
+            },
+        )
+    )
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: fake_compare)
+    res = asyncio.run(fetch_github_changelog(from_commit="aaaaaaa", to_commit="2222222"))
+    assert res["offline"] is False
+    assert res["total_commits"] == 2
+    assert "/compare/aaaaaaa...2222222" in fake_compare.last_url
+    # Newest commit first.
+    assert [c["title"] for c in res["commits"]] == ["Second change", "First change"]
+    assert res["commits"][1]["body"] == "Details line"
+
+    # Offline / network error returns clean fallback without raising.
+    fake_err = _FakeClient(exc=httpx.ConnectError("offline"))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: fake_err)
+    offline_res = asyncio.run(fetch_github_changelog(from_commit="aaaaaaa", to_commit="2222222"))
+    assert offline_res["offline"] is True
+    assert offline_res["commits"] == []
+    assert "compare/aaaaaaa...2222222" in offline_res["compare_url"]
+
+

@@ -248,6 +248,12 @@ export default function BackupSettings() {
               Check for Updates &amp; Restart
             </button>
             <button
+              onClick={() => window.dispatchEvent(new CustomEvent('wb:open-changelog'))}
+              className="min-h-10 px-4 py-2 bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 rounded-lg text-sm font-medium transition-colors"
+            >
+              What&apos;s New
+            </button>
+            <button
               onClick={() => window.WorldBoxAndroid?.openTermuxMigration?.()}
               className="min-h-10 px-4 py-2 bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 rounded-lg text-sm font-medium transition-colors"
             >

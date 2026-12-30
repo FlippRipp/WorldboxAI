@@ -458,3 +458,105 @@ class MigrationTokenStore:
             self._code = None
             self._expires_at = 0.0
         return ok
+
+
+_HEX_SHA_RE = __import__("re").compile(r"^[0-9a-fA-F]{7,40}$")
+DEFAULT_GITHUB_REPO = "FlippRipp/WorldboxAI"
+
+
+def _clean_ref(value: Optional[str]) -> str:
+    v = (value or "").strip()
+    if v == "main" or _HEX_SHA_RE.match(v):
+        return v
+    return ""
+
+
+def _parse_github_commit(item: dict[str, Any]) -> dict[str, Any]:
+    sha = str(item.get("sha") or "")
+    commit_obj = item.get("commit") or {}
+    raw_msg = str(commit_obj.get("message") or "").strip()
+    lines = raw_msg.splitlines()
+    title = lines[0].strip() if lines else "(no message)"
+    body = "\n".join(lines[1:]).strip() if len(lines) > 1 else ""
+    author_obj = commit_obj.get("author") or {}
+    return {
+        "sha": sha,
+        "short_sha": sha[:7],
+        "title": title,
+        "body": body,
+        "date": str(author_obj.get("date") or ""),
+        "author": str(author_obj.get("name") or ""),
+    }
+
+
+async def fetch_github_changelog(
+    from_commit: Optional[str] = None,
+    to_commit: Optional[str] = None,
+    *,
+    limit: int = 12,
+    github_repo: str = DEFAULT_GITHUB_REPO,
+) -> dict[str, Any]:
+    """Fetch human-readable commit entries between `from_commit` and `to_commit`
+    from GitHub (or recent commits when `from_commit` is omitted). Never raises
+    on network/rate-limit failures so the UI can degrade cleanly."""
+    import httpx
+
+    safe_limit = max(1, min(int(limit or 12), 30))
+    frm = _clean_ref(from_commit)
+    to = _clean_ref(to_commit) or "main"
+
+    use_compare = bool(frm and to and frm != "main" and to != "main" and not to.startswith(frm) and not frm.startswith(to))
+    if use_compare:
+        api_url = f"https://api.github.com/repos/{github_repo}/compare/{frm}...{to}"
+        web_url = f"https://github.com/{github_repo}/compare/{frm[:8]}...{to[:8]}"
+    else:
+        api_url = f"https://api.github.com/repos/{github_repo}/commits?sha={to}&per_page={safe_limit}"
+        web_url = f"https://github.com/{github_repo}/commits/{to[:8] if to != 'main' else 'main'}"
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "WorldBoxAI-Changelog",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+            resp = await client.get(api_url, headers=headers)
+            if resp.status_code != 200:
+                return {
+                    "from_commit": frm,
+                    "to_commit": to,
+                    "commits": [],
+                    "total_commits": 0,
+                    "compare_url": web_url,
+                    "offline": True,
+                }
+            data = resp.json()
+    except Exception:
+        return {
+            "from_commit": frm,
+            "to_commit": to,
+            "commits": [],
+            "total_commits": 0,
+            "compare_url": web_url,
+            "offline": True,
+        }
+
+    if use_compare and isinstance(data, dict):
+        raw_commits = list(reversed(data.get("commits") or []))
+        total = int(data.get("total_commits") or len(raw_commits))
+        commits = [_parse_github_commit(c) for c in raw_commits[:safe_limit]]
+    elif isinstance(data, list):
+        commits = [_parse_github_commit(c) for c in data[:safe_limit]]
+        total = len(commits)
+    else:
+        commits = []
+        total = 0
+
+    return {
+        "from_commit": frm,
+        "to_commit": to,
+        "commits": commits,
+        "total_commits": total,
+        "compare_url": web_url,
+        "offline": False,
+    }

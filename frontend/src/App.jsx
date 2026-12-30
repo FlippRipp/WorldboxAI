@@ -40,6 +40,7 @@ import { useRootBackNavigation, useBackTrap } from './hooks/useBackNavigation';
 import LLMInspectorButton from './components/LLMInspector/LLMInspectorButton';
 import LLMInspectorPanel from './components/LLMInspector/LLMInspectorPanel';
 import DebugBridgeOverlay from './components/shared/DebugBridgeOverlay';
+import UpdateChangelogModal from './components/shared/UpdateChangelogModal';
 import { api } from './lib/api';
 import './index.css';
 
@@ -1025,6 +1026,7 @@ export default function App() {
       <LLMInspectorProvider>
         <AppContent />
         <DebugBridgeOverlay />
+        <UpdateChangelogModal />
         <LLMInspectorButton />
         <LLMInspectorPanel />
       </LLMInspectorProvider>
