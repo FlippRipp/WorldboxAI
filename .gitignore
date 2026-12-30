@@ -3,7 +3,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .eggs/
-dist/
+/dist/
 build/
 
 # Virtual environment
@@ -25,9 +25,8 @@ data/providers/*.tmp
 # Paired diagnostic bridge keys (per-device secrets, never committed)
 data/debug_bridge/
 
-# Frontend
+# Frontend (frontend/dist/ is tracked on main for instant zero-CI Android OTA)
 frontend/node_modules/
-frontend/dist/
 
 # IDE
 .vscode/

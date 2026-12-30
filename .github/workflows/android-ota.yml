@@ -1,35 +1,30 @@
-name: Android OTA & APK Release
+name: Android APK Build (Native Changes Only)
 
+# Regular code/UI updates are pulled directly from `main` by the Android app
+# with zero CI wait. This workflow only builds and attaches a new APK when
+# Kotlin/Gradle code or compiled Python dependencies change (or on manual run).
 on:
   push:
     branches: [main]
+    paths:
+      - "android/**"
+      - "requirements.txt"
   workflow_dispatch:
-    inputs:
-      build_apk:
-        description: "Also rebuild and upload WorldBox-arm64.apk"
-        required: false
-        default: "false"
-        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: android-ota-release
-  cancel-in-progress: false
+  group: android-apk-release
+  cancel-in-progress: true
 
 jobs:
-  publish-ota:
-    name: Build & Publish OTA Bundle
+  build-apk:
+    name: Build & Publish Android APK
     runs-on: ubuntu-latest
-    outputs:
-      min_apk_version: ${{ steps.meta.outputs.min_apk_version }}
-      should_build_apk: ${{ steps.meta.outputs.should_build_apk }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
 
       - name: Set up Node 22
         uses: actions/setup-node@v4
@@ -43,91 +38,26 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Determine min APK version & whether APK rebuild is needed
-        id: meta
-        run: |
-          MIN_APK=$(grep -E 'versionCode\s*=' android/app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')
-          MIN_APK="${MIN_APK:-1}"
-          echo "min_apk_version=$MIN_APK" >> "$GITHUB_OUTPUT"
-
-          SHOULD_APK="false"
-          if [ "${{ inputs.build_apk }}" = "true" ]; then
-            SHOULD_APK="true"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            if git diff --name-only HEAD~1 HEAD | grep -qE '^(android/|requirements\.txt$)'; then
-              SHOULD_APK="true"
-            fi
-          fi
-          echo "should_build_apk=$SHOULD_APK" >> "$GITHUB_OUTPUT"
-          echo "min_apk_version=$MIN_APK should_build_apk=$SHOULD_APK"
-
-      - name: Build OTA bundle & manifest
-        run: |
-          python3 tools/build_ota_bundle.py \
-            --out-dir dist_ota \
-            --min-apk-version "${{ steps.meta.outputs.min_apk_version }}" \
-            --release-tag ota-latest \
-            --github-repo "${{ github.repository }}"
-
-      - name: Upload OTA bundle artifact for APK job
-        if: steps.meta.outputs.should_build_apk == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ota-bundle
-          path: |
-            dist_ota/worldbox-ota-bundle.zip
-            dist_ota/manifest.json
-          retention-days: 1
-
-      - name: Publish OTA bundle to rolling GitHub Release (ota-latest)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          SHORT_SHA="${GITHUB_SHA::8}"
-          NOTES="Rolling Android OTA release updated from \`main\` (\`${SHORT_SHA}\`). Minimum APK versionCode: \`${{ steps.meta.outputs.min_apk_version }}\`."
-          if gh release view ota-latest >/dev/null 2>&1; then
-            gh release upload ota-latest dist_ota/worldbox-ota-bundle.zip dist_ota/manifest.json --clobber
-            gh release edit ota-latest --notes "$NOTES" --target "$GITHUB_SHA"
-          else
-            gh release create ota-latest dist_ota/worldbox-ota-bundle.zip dist_ota/manifest.json \
-              --title "WorldBox Android (Rolling OTA)" \
-              --notes "$NOTES" \
-              --target "$GITHUB_SHA"
-          fi
-
-  build-apk:
-    name: Build & Publish Android APK
-    needs: publish-ota
-    if: needs.publish-ota.outputs.should_build_apk == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.8"
 
-      - name: Download OTA bundle snapshot for APK assets
-        uses: actions/download-artifact@v4
-        with:
-          name: ota-bundle
-          path: android/app/src/main/assets
-
-      - name: Rename bundled manifest
-        run: mv android/app/src/main/assets/manifest.json android/app/src/main/assets/bundled_manifest.json
+      - name: Build bundled offline snapshot for APK assets
+        run: |
+          MIN_APK=$(grep -E 'versionCode\s*=' android/app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')
+          python3 tools/build_ota_bundle.py \
+            --out-dir android/app/src/main/assets \
+            --min-apk-version "${MIN_APK:-2}" \
+            --release-tag ota-latest \
+            --github-repo "${{ github.repository }}"
+          mv android/app/src/main/assets/manifest.json android/app/src/main/assets/bundled_manifest.json
 
       - name: Decode release keystore (if configured)
         env:
@@ -152,4 +82,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk WorldBox-arm64.apk
-          gh release upload ota-latest WorldBox-arm64.apk --clobber
+          SHORT_SHA="${GITHUB_SHA::8}"
+          NOTES="Latest release-signed WorldBox Android APK (\`${SHORT_SHA}\`). Regular code updates pull directly from \`main\`."
+          if gh release view ota-latest >/dev/null 2>&1; then
+            gh release upload ota-latest WorldBox-arm64.apk --clobber
+            gh release edit ota-latest --notes "$NOTES" --target main
+          else
+            gh release create ota-latest WorldBox-arm64.apk \
+              --title "WorldBox Android APK" \
+              --notes "$NOTES" \
+              --target main
+          fi

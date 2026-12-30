@@ -38,6 +38,10 @@ These directives apply to all coding agents working on this repository (local an
 - Running the test suite mutates fixtures under `test_data/` (`save1.wbx`,
   snapshot zips). Restore them with `git checkout -- test_data` instead of
   committing them.
+- When changing anything under `frontend/src/` or `frontend/public/`, run
+  `npm run build --prefix frontend` and include the updated `frontend/dist/`
+  in your commit — the Android app pulls `main` directly for instant OTA
+  updates without waiting on GitHub Actions.
 - Treat pushed history as immutable: never force-push or rewrite commits that
   are already on the remote (including to fix commit signatures or
   "Unverified" badges), even if a hook or tool suggests it. If a check flags

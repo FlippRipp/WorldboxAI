@@ -10,16 +10,12 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
 data class OtaManifest(
     val commit: String,
     val shortCommit: String,
     val minApkVersion: Int,
-    val bundleUrl: String,
-    val bundleSha256: String,
-    val bundleSize: Long,
     val apkUrl: String,
 )
 
@@ -74,13 +70,12 @@ class OtaManager(private val context: Context) {
             || extractedBundledCommit != bundledCommit
 
         if (needBundledExtract) {
-            onStatus("Preparing WorldBox…", "Unpacking built-in engine (first run)")
+            onStatus("Preparing WorldBox…", "Unpacking built-in engine")
             extractAssetZip(BUNDLED_ASSET_ZIP, bundledDir)
             prefs.edit()
                 .putInt(KEY_BUNDLED_APK_CODE, BuildConfig.VERSION_CODE)
                 .putString(KEY_BUNDLED_COMMIT, bundledCommit)
                 .apply()
-            // If no valid active release exists yet (or APK itself was upgraded), activate bundled.
             val currentId = prefs.getString(KEY_ACTIVE_ID, null)
             if (currentId == null || !isValidReleaseDir(File(releasesRoot, currentId)) || extractedApkCode < BuildConfig.VERSION_CODE) {
                 prefs.edit()
@@ -103,61 +98,92 @@ class OtaManager(private val context: Context) {
     }
 
     /**
-     * Checks `ota-latest/manifest.json` on GitHub Releases and downloads/extracts
-     * a new OTA bundle if a newer commit is available on `main`.
+     * Checks the live HEAD commit of `main` directly on GitHub (via Git smart-HTTP
+     * `info/refs`, zero CDN cache delay, zero GitHub Actions dependency, and no
+     * 60/hr REST API rate limit) and pulls `codeload.github.com/.../zip/<sha>`
+     * whenever `main` has a newer commit.
      */
     fun checkAndApplyUpdate(
         current: ActiveRelease,
         onStatus: (title: String, detail: String, progressPercent: Int?) -> Unit,
     ): OtaCheckResult {
-        onStatus("Checking for updates…", "Contacting GitHub Releases", null)
-        val manifest = try {
-            fetchManifest(BuildConfig.OTA_MANIFEST_URL)
+        val branch = BuildConfig.GITHUB_BRANCH
+        onStatus("Checking for updates…", "Checking $branch on GitHub", null)
+
+        val remoteSha = try {
+            fetchLatestBranchCommit(BuildConfig.GITHUB_REPO, branch)
         } catch (e: Exception) {
-            Log.w(TAG, "OTA manifest check skipped: ${e.message}")
+            Log.w(TAG, "Direct GitHub update check skipped: ${e.message}")
             return OtaCheckResult.SkippedOffline(current, e.message ?: "Offline")
         }
 
-        if (manifest.minApkVersion > BuildConfig.VERSION_CODE) {
-            return OtaCheckResult.ApkUpdateRequired(manifest, current)
-        }
-
-        if (manifest.commit == current.commit) {
+        val shortSha = remoteSha.take(8)
+        if (remoteSha == current.commit) {
             return OtaCheckResult.UpToDate(current)
         }
 
         val badCommits = prefs.getStringSet(KEY_BAD_COMMITS, emptySet()) ?: emptySet()
-        if (badCommits.contains(manifest.commit)) {
-            Log.w(TAG, "Skipping blacklisted commit ${manifest.shortCommit}")
+        if (badCommits.contains(remoteSha)) {
+            Log.w(TAG, "Skipping blacklisted commit $shortSha")
             return OtaCheckResult.UpToDate(current)
         }
 
-        val targetId = "ota-${manifest.shortCommit}"
+        val targetId = "main-$shortSha"
         val targetDir = File(releasesRoot, targetId)
         if (!isValidReleaseDir(targetDir)) {
-            val tmpZip = File(context.cacheDir, "ota_${manifest.shortCommit}.zip")
+            val zipUrl = "https://codeload.github.com/${BuildConfig.GITHUB_REPO}/zip/$remoteSha"
+            val tmpZip = File(context.cacheDir, "main_$shortSha.zip")
+            val stagingDir = File(releasesRoot, ".staging-$targetId")
             try {
-                downloadFile(manifest.bundleUrl, tmpZip, manifest.bundleSize) { downloaded, total ->
+                downloadFile(zipUrl, tmpZip, -1L) { downloaded, total ->
                     val pct = if (total > 0) ((downloaded * 100) / total).toInt().coerceIn(0, 100) else null
                     val dlMb = String.format("%.1f", downloaded / (1024.0 * 1024.0))
                     val totMb = if (total > 0) String.format(" / %.1f MB", total / (1024.0 * 1024.0)) else " MB"
-                    onStatus("Downloading update (${manifest.shortCommit})…", "$dlMb$totMb", pct)
+                    onStatus("Downloading update ($shortSha)…", "$dlMb$totMb", pct)
                 }
 
-                onStatus("Verifying update…", "Checking SHA-256 integrity", null)
-                val actualSha = sha256File(tmpZip)
-                if (manifest.bundleSha256.isNotBlank() && !actualSha.equals(manifest.bundleSha256, ignoreCase = true)) {
-                    throw IllegalStateException("Checksum mismatch (expected ${manifest.bundleSha256.take(12)}, got ${actualSha.take(12)})")
-                }
-
-                onStatus("Installing update…", "Extracting ${manifest.shortCommit}", null)
-                val stagingDir = File(releasesRoot, ".staging-$targetId")
+                onStatus("Installing update…", "Applying commit $shortSha", null)
                 if (stagingDir.exists()) stagingDir.deleteRecursively()
-                FileInputStream(tmpZip).use { extractZipStream(it, stagingDir) }
+                FileInputStream(tmpZip).use { extractGitHubSourceZip(it, stagingDir) }
+
+                // Check android/ota_config.json (if present) for native APK version floor.
+                val otaCfg = readOtaConfig(File(stagingDir, "android/ota_config.json"))
+                val minApk = otaCfg?.optInt("min_apk_version", 1) ?: 1
+                val apkUrl = otaCfg?.optString("apk_url", BuildConfig.DEFAULT_APK_URL)
+                    ?.ifBlank { BuildConfig.DEFAULT_APK_URL }
+                    ?: BuildConfig.DEFAULT_APK_URL
+                if (minApk > BuildConfig.VERSION_CODE) {
+                    stagingDir.deleteRecursively()
+                    return OtaCheckResult.ApkUpdateRequired(
+                        OtaManifest(
+                            commit = remoteSha,
+                            shortCommit = shortSha,
+                            minApkVersion = minApk,
+                            apkUrl = apkUrl,
+                        ),
+                        current,
+                    )
+                }
+
+                // Defensive fallback: if a commit didn't include frontend/dist/index.html,
+                // preserve the previous release's built frontend so the app still boots.
+                val stagedIndex = File(stagingDir, "frontend/dist/index.html")
+                val prevDist = File(current.dir, "frontend/dist")
+                if (!stagedIndex.isFile && prevDist.isDirectory) {
+                    Log.w(TAG, "Commit $shortSha missing frontend/dist; carrying over previous build")
+                    prevDist.copyRecursively(File(stagingDir, "frontend/dist"), overwrite = true)
+                }
+
+                // Carry over content-addressed jsx_cache/<sha1>.cjs so unchanged module
+                // JSX files load instantly; any edited module JSX compiles in-browser.
+                val prevJsxCache = File(current.dir, "jsx_cache")
+                if (prevJsxCache.isDirectory) {
+                    prevJsxCache.copyRecursively(File(stagingDir, "jsx_cache"), overwrite = true)
+                }
 
                 if (!isValidReleaseDir(stagingDir)) {
                     stagingDir.deleteRecursively()
-                    throw IllegalStateException("Downloaded bundle is missing backend or frontend/dist")
+                    throw IllegalStateException("Downloaded commit $shortSha is missing backend or frontend/dist")
                 }
 
                 if (targetDir.exists()) targetDir.deleteRecursively()
@@ -166,7 +192,8 @@ class OtaManager(private val context: Context) {
                     stagingDir.deleteRecursively()
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "OTA download/install failed, keeping current release", e)
+                Log.e(TAG, "Direct main update failed, keeping current release", e)
+                if (stagingDir.exists()) stagingDir.deleteRecursively()
                 return OtaCheckResult.SkippedOffline(current, "Update failed: ${e.message}")
             } finally {
                 tmpZip.delete()
@@ -175,11 +202,11 @@ class OtaManager(private val context: Context) {
 
         prefs.edit()
             .putString(KEY_ACTIVE_ID, targetId)
-            .putString(KEY_ACTIVE_COMMIT, manifest.commit)
+            .putString(KEY_ACTIVE_COMMIT, remoteSha)
             .apply()
 
         pruneOldReleases(keepIds = setOf(targetId, current.id, prefs.getString(KEY_LAST_GOOD_ID, "") ?: ""))
-        return OtaCheckResult.Updated(ActiveRelease(targetId, manifest.commit, targetDir, isNewlyApplied = true))
+        return OtaCheckResult.Updated(ActiveRelease(targetId, remoteSha, targetDir, isNewlyApplied = true))
     }
 
     fun markHealthy(release: ActiveRelease) {
@@ -191,8 +218,8 @@ class OtaManager(private val context: Context) {
     }
 
     /**
-     * Blacklists a newly-applied OTA commit that failed `/api/health` on startup
-     * and reverts `active_release` back to `last_good_release` (or bundled snapshot).
+     * Blacklists a newly-applied commit that failed `/api/health` on startup
+     * and reverts `active_release` back to `last_good_release`.
      */
     fun rollbackFailedRelease(failed: ActiveRelease): ActiveRelease? {
         val lastGoodId = prefs.getString(KEY_LAST_GOOD_ID, null)
@@ -239,31 +266,54 @@ class OtaManager(private val context: Context) {
         }
     }
 
+    private fun readOtaConfig(file: File): JSONObject? {
+        if (!file.isFile) return null
+        return try {
+            JSONObject(file.readText())
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun isValidReleaseDir(dir: File): Boolean {
         return dir.isDirectory
             && File(dir, "backend/api/server.py").isFile
             && File(dir, "frontend/dist/index.html").isFile
     }
 
-    private fun fetchManifest(urlString: String): OtaManifest {
-        val conn = openFollowRedirects(urlString, connectTimeoutMs = 4000, readTimeoutMs = 5000)
+    /**
+     * Queries GitHub's Git smart-HTTP `info/refs` endpoint for the exact live
+     * 40-char SHA of `refs/heads/<branch>` (uncached, no REST API 60/hr limit).
+     * Falls back to GitHub's REST commits API if smart-HTTP is unavailable.
+     */
+    private fun fetchLatestBranchCommit(repo: String, branch: String): String {
         try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code")
+            val smartUrl = "https://github.com/$repo.git/info/refs?service=git-upload-pack"
+            val conn = openFollowRedirects(smartUrl, connectTimeoutMs = 4000, readTimeoutMs = 5000)
+            try {
+                if (conn.responseCode in 200..299) {
+                    val text = conn.inputStream.bufferedReader(Charsets.ISO_8859_1).use { it.readText() }
+                    val regex = Regex("([0-9a-f]{40})\\s+refs/heads/${Regex.escape(branch)}(?:\\u0000|\\r|\\n|$)")
+                    val match = regex.find(text)
+                    if (match != null) {
+                        return match.groupValues[1]
+                    }
+                }
+            } finally {
+                conn.disconnect()
             }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val json = JSONObject(body)
-            val commit = json.getString("commit")
-            return OtaManifest(
-                commit = commit,
-                shortCommit = json.optString("short_commit", commit.take(8)),
-                minApkVersion = json.optInt("min_apk_version", 1),
-                bundleUrl = json.getString("bundle_url"),
-                bundleSha256 = json.optString("bundle_sha256", ""),
-                bundleSize = json.optLong("bundle_size", -1L),
-                apkUrl = json.optString("apk_url", ""),
-            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Smart-HTTP ref lookup failed, trying REST API fallback: ${e.message}")
+        }
+
+        val apiUrl = "https://api.github.com/repos/$repo/commits/$branch"
+        val conn = openFollowRedirects(apiUrl, connectTimeoutMs = 4000, readTimeoutMs = 5000)
+        try {
+            if (conn.responseCode !in 200..299) {
+                throw IllegalStateException("GitHub API HTTP ${conn.responseCode}")
+            }
+            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            return json.getString("sha")
         } finally {
             conn.disconnect()
         }
@@ -275,7 +325,7 @@ class OtaManager(private val context: Context) {
         expectedSize: Long,
         onProgress: (downloaded: Long, total: Long) -> Unit,
     ) {
-        val conn = openFollowRedirects(urlString, connectTimeoutMs = 10000, readTimeoutMs = 30000)
+        val conn = openFollowRedirects(urlString, connectTimeoutMs = 10000, readTimeoutMs = 45000)
         try {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("Download failed: HTTP ${conn.responseCode}")
@@ -326,6 +376,69 @@ class OtaManager(private val context: Context) {
         throw IllegalStateException("Too many HTTP redirects")
     }
 
+    /**
+     * Extracts only the runtime directories (`backend/`, `modules/`, `frontend/dist/`,
+     * `demo_data/`, `android/ota_config.json`) from a GitHub `codeload` source zip,
+     * stripping the top-level `<repo>-<sha>/` folder and skipping tests/caches.
+     */
+    private fun extractGitHubSourceZip(input: InputStream, destDir: File) {
+        destDir.mkdirs()
+        val canonicalRoot = destDir.canonicalPath + File.separator
+        ZipInputStream(BufferedInputStream(input)).use { zis ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                if (entry.isDirectory) {
+                    zis.closeEntry()
+                    continue
+                }
+                val slashIdx = entry.name.indexOf('/')
+                if (slashIdx < 0 || slashIdx == entry.name.length - 1) {
+                    zis.closeEntry()
+                    continue
+                }
+                val rel = entry.name.substring(slashIdx + 1)
+                if (!shouldExtractRepoPath(rel)) {
+                    zis.closeEntry()
+                    continue
+                }
+                val outFile = File(destDir, rel)
+                if (!outFile.canonicalPath.startsWith(canonicalRoot)) {
+                    throw SecurityException("Blocked zip path traversal: ${entry.name}")
+                }
+                outFile.parentFile?.mkdirs()
+                FileOutputStream(outFile).use { fos ->
+                    while (true) {
+                        val n = zis.read(buf)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                    }
+                }
+                zis.closeEntry()
+            }
+        }
+    }
+
+    private fun shouldExtractRepoPath(rel: String): Boolean {
+        val allowed = rel.startsWith("backend/")
+            || rel.startsWith("modules/")
+            || rel.startsWith("frontend/dist/")
+            || rel.startsWith("demo_data/")
+            || rel == "android/ota_config.json"
+        if (!allowed) return false
+
+        val parts = rel.split('/')
+        if (parts.any { it == "__pycache__" || it == "node_modules" || it == ".git" }) return false
+        val fname = parts.last()
+        if (fname == ".env" || fname.endsWith(".pyc") || fname.endsWith(".pyo")) return false
+        if ((rel.startsWith("backend/") || rel.startsWith("modules/"))
+            && (fname.startsWith("test_") || fname == "conftest.py")
+        ) {
+            return false
+        }
+        return true
+    }
+
     private fun extractAssetZip(assetName: String, targetDir: File) {
         val staging = File(releasesRoot, ".staging-${targetDir.name}")
         if (staging.exists()) staging.deleteRecursively()
@@ -363,19 +476,6 @@ class OtaManager(private val context: Context) {
                 zis.closeEntry()
             }
         }
-    }
-
-    private fun sha256File(file: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        FileInputStream(file).use { fis ->
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                val n = fis.read(buf)
-                if (n <= 0) break
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun pruneOldReleases(keepIds: Set<String>) {

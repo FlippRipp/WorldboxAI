@@ -24,18 +24,23 @@ android {
         applicationId = "com.worldbox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
-        buildConfigField(
-            "String",
-            "OTA_MANIFEST_URL",
-            "\"https://github.com/FlippRipp/WorldboxAI/releases/download/ota-latest/manifest.json\""
-        )
         buildConfigField(
             "String",
             "GITHUB_REPO",
             "\"FlippRipp/WorldboxAI\""
+        )
+        buildConfigField(
+            "String",
+            "GITHUB_BRANCH",
+            "\"main\""
+        )
+        buildConfigField(
+            "String",
+            "DEFAULT_APK_URL",
+            "\"https://github.com/FlippRipp/WorldboxAI/releases/download/ota-latest/WorldBox-arm64.apk\""
         )
 
         ndk {
