@@ -48,9 +48,7 @@ class EngineService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                shutdownEngine()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                terminateCleanly()
                 return START_NOT_STICKY
             }
         }
@@ -68,7 +66,7 @@ class EngineService : Service() {
         val port = intent?.getIntExtra(EXTRA_PORT, 8321) ?: 8321
 
         if (isRunning.get() && serverThread?.isAlive == true) {
-            return START_STICKY
+            return START_NOT_STICKY
         }
         if (releaseDir.isBlank() || userDataDir.isBlank()) {
             Log.w(TAG, "Missing releaseDir or userDataDir; stopping service")
@@ -104,7 +102,28 @@ class EngineService : Service() {
             start()
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.i(TAG, "App swiped away from Recents — shutting down WorldBox engine")
+        super.onTaskRemoved(rootIntent)
+        terminateCleanly()
+    }
+
+    private fun terminateCleanly() {
+        shutdownEngine()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        // Give uvicorn a brief moment to close sockets cleanly, then exit the process
+        // so the next launch is a true cold start that checks for updates.
+        Thread({
+            try {
+                Thread.sleep(250)
+            } catch (_: InterruptedException) {
+            }
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }, "WorldBox-Shutdown").start()
     }
 
     private fun shutdownEngine() {
