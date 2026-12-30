@@ -106,9 +106,19 @@ if data_dir == global_data_dir:
 else:
     profile_id = hashlib.sha1(data_dir.encode("utf-8")).hexdigest()[:8]
 
+# Persistent directory for user-installed / migrated third-party modules so
+# they survive OTA code swaps on Android without touching built-in modules/.
+user_modules_dir = os.path.abspath(
+    os.environ.get("WB_USER_MODULES_DIR") or os.path.join(global_data_dir, "user_modules")
+)
+
 # Module enable/disable/install state is app-wide (like provider API keys):
 # anchored to global_data_dir so all profiles share one module set.
-registry = ModuleRegistry(modules_dir, state_path=os.path.join(global_data_dir, "modules_state.json"))
+registry = ModuleRegistry(
+    modules_dir,
+    state_path=os.path.join(global_data_dir, "modules_state.json"),
+    user_modules_dir=user_modules_dir,
+)
 registry.load_all_modules()
 
 backend_settings = SettingsRegistry()
@@ -480,26 +490,29 @@ async def get_module_jsx(mod_id: str, filename: str):
             return FileResponse(file_real, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
         return None
 
-    for item in os.listdir(modules_dir):
-        candidate = os.path.join(modules_dir, item)
-        if not os.path.isdir(candidate):
+    for root_dir in registry.all_modules_dirs():
+        if not os.path.isdir(root_dir):
             continue
-        manifest_path = os.path.join(candidate, "manifest.json")
-        if os.path.exists(manifest_path):
-            try:
-                with open(manifest_path, "r", encoding="utf-8") as f:
-                    manifest = __import__("json").load(f)
-            except Exception:
+        for item in os.listdir(root_dir):
+            candidate = os.path.join(root_dir, item)
+            if not os.path.isdir(candidate):
                 continue
-            if manifest.get("id") == mod_id:
+            manifest_path = os.path.join(candidate, "manifest.json")
+            if os.path.exists(manifest_path):
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as f:
+                        manifest = __import__("json").load(f)
+                except Exception:
+                    continue
+                if manifest.get("id") == mod_id:
+                    resp = _serve_from(candidate)
+                    if resp is not None:
+                        return resp
+            # Also try folder-name matching
+            if os.path.basename(candidate) == mod_id or os.path.basename(candidate).replace("wb_", "") == mod_id:
                 resp = _serve_from(candidate)
                 if resp is not None:
                     return resp
-        # Also try folder-name matching
-        if os.path.basename(candidate) == mod_id or os.path.basename(candidate).replace("wb_", "") == mod_id:
-            resp = _serve_from(candidate)
-            if resp is not None:
-                return resp
     raise HTTPException(status_code=404, detail=f"File {filename} not found for module {mod_id}.")
 
 
@@ -512,7 +525,12 @@ async def get_module_widget_bundle(mod_id: str, request: Request, entry: str = "
     from backend.engine.jsx_compiler import build_widget_bundle
     try:
         etag, payload = await asyncio.to_thread(
-            build_widget_bundle, modules_dir, base_dir, mod_id, entry
+            build_widget_bundle,
+            modules_dir,
+            base_dir,
+            mod_id,
+            entry,
+            [user_modules_dir],
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -3380,7 +3398,12 @@ _backend_env_path = os.path.join(os.path.dirname(__file__), "..", ".env")
 @app.get("/api/backup/info")
 async def get_backup_info():
     summary = await asyncio.to_thread(
-        summarize_user_data, data_dir, global_data_dir, _backend_env_path
+        summarize_user_data,
+        data_dir,
+        global_data_dir,
+        _backend_env_path,
+        modules_dir=modules_dir,
+        user_modules_dir=user_modules_dir,
     )
     return {
         "summary": summary,
@@ -3423,6 +3446,8 @@ async def export_backup(
             data_dir,
             global_data_dir,
             _backend_env_path,
+            modules_dir=modules_dir,
+            user_modules_dir=user_modules_dir,
             include_secrets=include_secrets,
             include_logs=include_logs,
         )

@@ -39,6 +39,8 @@ def main() -> None:
 
     global_data_dir = os.path.abspath(os.environ.get("WB_GLOBAL_DATA_DIR") or os.path.join(REPO_ROOT, "data"))
     data_dir = os.path.abspath(os.environ.get("WB_DATA_DIR") or global_data_dir)
+    modules_dir = os.path.abspath(os.environ.get("WB_MODULES_DIR") or os.path.join(REPO_ROOT, "modules"))
+    user_modules_dir = os.path.abspath(os.environ.get("WB_USER_MODULES_DIR") or os.path.join(global_data_dir, "user_modules"))
     backend_env = os.path.join(REPO_ROOT, "backend", ".env")
     out_path = os.path.abspath(args.out or _default_out_path())
 
@@ -47,6 +49,8 @@ def main() -> None:
         data_dir,
         global_data_dir,
         backend_env_path=backend_env,
+        modules_dir=modules_dir,
+        user_modules_dir=user_modules_dir,
         include_secrets=not args.no_secrets,
         include_logs=args.include_logs,
     )

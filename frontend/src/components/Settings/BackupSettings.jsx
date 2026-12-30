@@ -128,7 +128,7 @@ export default function BackupSettings() {
           <div>
             <h4 className="text-sm font-semibold text-gray-100">Full Portable Backup</h4>
             <p className="text-xs text-gray-400">
-              Saves, worlds, characters, lorebooks, scenarios, prompt presets, theme, and provider settings in one `.zip`.
+              Saves, worlds, characters, lorebooks, scenarios, prompt presets, custom modules, theme, and provider settings in one `.zip`.
             </p>
           </div>
         </div>
@@ -136,13 +136,14 @@ export default function BackupSettings() {
         {loading ? (
           <p className="text-xs text-gray-500 animate-pulse">Scanning local data…</p>
         ) : summary ? (
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-center">
             {[
               ['Saves', summary.saves],
               ['Worlds', summary.worlds],
               ['Characters', summary.characters],
               ['Lorebooks', summary.lorebooks],
               ['Scenarios', summary.scenarios],
+              ['Custom Mods', summary.custom_modules ?? 0],
             ].map(([label, val]) => (
               <div key={label} className="bg-gray-950/70 border border-gray-800 rounded-lg py-2 px-2">
                 <div className="text-base font-bold text-purple-300">{val}</div>

@@ -2,8 +2,8 @@
 
 Archives all user-owned state (saves, worlds, characters, lorebooks, scenarios,
 prompt presets, prompt library, theme, global settings, provider API keys,
-module state, and .env) into a single portable `.zip` that can be restored on
-Android, desktop, or Termux.
+module state, custom third-party modules, and .env) into a single portable
+`.zip` that can be restored on Android, desktop, or Termux.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ import json
 import os
 import secrets
 import shutil
-import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -21,9 +20,23 @@ from typing import Any, Optional
 BACKUP_FORMAT_VERSION = 1
 
 # Transient / host-specific directories omitted from portable backups.
-_SKIP_DIR_NAMES = {"__pycache__", "debug_bridge", ".git", "tmp"}
+_SKIP_DIR_NAMES = {"__pycache__", "debug_bridge", ".git", "tmp", "node_modules"}
 _SKIP_FILE_SUFFIXES = (".tmp", ".lock", ".pyc")
 _SKIP_RELATIVE_DATA_DIRS = {"logs"}
+
+# Stock built-in WorldBox module folder names & IDs (already shipped with APK/OTA).
+_BUILTIN_MODULE_NAMES = {
+    "wb_character_tracker", "character_tracker",
+    "wb_core_rpg", "core_rpg",
+    "wb_image_gen", "image_gen",
+    "wb_inventory", "inventory",
+    "wb_npc_system", "npc_system",
+    "wb_plot_director", "plot_director",
+    "wb_test_sidebar", "test_sidebar",
+    "wb_time_tracker", "time_tracker",
+    "wb_tts", "tts",
+    "wb_worldgen", "worldgen",
+}
 
 # Maximum uncompressed total size allowed on restore (2 GB safety cap).
 MAX_RESTORE_BYTES = 2 * 1024 * 1024 * 1024
@@ -42,10 +55,89 @@ def _count_items(directory: str, predicate) -> int:
         return 0
 
 
+def _read_installed_module_ids(global_data_dir: str) -> set[str]:
+    state_path = os.path.join(global_data_dir, "modules_state.json")
+    if not os.path.isfile(state_path):
+        return set()
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        installed = raw.get("installed", [])
+        if isinstance(installed, list):
+            return {m for m in installed if isinstance(m, str)}
+    except Exception:
+        pass
+    return set()
+
+
+def discover_custom_module_dirs(
+    global_data_dir: str,
+    modules_dir: Optional[str] = None,
+    user_modules_dir: Optional[str] = None,
+) -> list[tuple[str, str]]:
+    """Return `[(folder_name, abs_path), ...]` for all user-installed or custom
+    third-party modules found in `user_modules_dir` or `modules_dir`.
+
+    Matches:
+      - Every valid module folder inside `user_modules_dir` (e.g. `data/user_modules/`),
+      - Every folder inside `modules_dir` whose manifest ID is listed in
+        `modules_state.json["installed"]`, or whose folder/ID is not one of the
+        stock built-in WorldBox modules (catching manually dropped-in modules).
+    """
+    installed_ids = _read_installed_module_ids(global_data_dir)
+    found: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+    seen_folders: set[str] = set()
+
+    def _scan(root: Optional[str], *, treat_all_as_custom: bool) -> None:
+        if not root or not os.path.isdir(root):
+            return
+        for item in sorted(os.listdir(root)):
+            if item.startswith(".") or item in _SKIP_DIR_NAMES:
+                continue
+            cand = os.path.join(root, item)
+            manifest_path = os.path.join(cand, "manifest.json")
+            if not (os.path.isdir(cand) and os.path.isfile(manifest_path)):
+                continue
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+                mod_id = str(manifest.get("id") or "").strip()
+            except Exception:
+                continue
+            if not mod_id:
+                continue
+            is_custom = (
+                treat_all_as_custom
+                or mod_id in installed_ids
+                or (item not in _BUILTIN_MODULE_NAMES and mod_id not in _BUILTIN_MODULE_NAMES)
+            )
+            if not is_custom:
+                continue
+            if mod_id in seen_ids:
+                continue
+            folder_name = item
+            if folder_name in seen_folders:
+                folder_name = mod_id
+            seen_ids.add(mod_id)
+            seen_folders.add(folder_name)
+            found.append((folder_name, cand))
+
+    # Prefer user_modules_dir first, then fall back to built-in modules_dir
+    # (where desktop/Termux installs custom modules by default).
+    effective_user_dir = user_modules_dir or os.path.join(global_data_dir, "user_modules")
+    _scan(effective_user_dir, treat_all_as_custom=True)
+    _scan(modules_dir, treat_all_as_custom=False)
+    return found
+
+
 def summarize_user_data(
     data_dir: str,
     global_data_dir: str,
     backend_env_path: Optional[str] = None,
+    *,
+    modules_dir: Optional[str] = None,
+    user_modules_dir: Optional[str] = None,
 ) -> dict[str, Any]:
     """Return non-sensitive counts describing the user's local WorldBox data."""
     saves_dir = os.path.join(data_dir, "saves")
@@ -61,6 +153,11 @@ def summarize_user_data(
     lorebooks = _count_items(lore_dir, lambda p, n: n.endswith(".json") and n != "links.json")
     scenarios_dir = os.path.join(data_dir, "scenarios")
     scenarios = _count_items(scenarios_dir, lambda p, n: n.endswith(".json"))
+    custom_modules = len(
+        discover_custom_module_dirs(
+            global_data_dir, modules_dir=modules_dir, user_modules_dir=user_modules_dir
+        )
+    )
 
     providers_dir = os.path.join(global_data_dir, "providers")
     has_provider_configs = False
@@ -81,6 +178,7 @@ def summarize_user_data(
         "characters": characters,
         "lorebooks": lorebooks,
         "scenarios": scenarios,
+        "custom_modules": custom_modules,
         "has_provider_configs": has_provider_configs,
         "has_env": has_env,
         "android": bool(os.environ.get("WB_ANDROID")),
@@ -88,13 +186,7 @@ def summarize_user_data(
 
 
 def _should_skip_file(filename: str) -> bool:
-    if filename.endswith(_SKIP_FILE_SUFFIXES):
-        return True
-    if filename.endswith(("-wal", "-shm")):
-        # SQLite WAL files are skipped only if empty; callers flush connections
-        # or we let SQLite's main db file + active WAL travel together.
-        return False
-    return False
+    return filename.endswith(_SKIP_FILE_SUFFIXES)
 
 
 def _add_tree(
@@ -150,6 +242,8 @@ def create_backup_archive(
     global_data_dir: str,
     backend_env_path: Optional[str] = None,
     *,
+    modules_dir: Optional[str] = None,
+    user_modules_dir: Optional[str] = None,
     include_secrets: bool = True,
     include_logs: bool = False,
 ) -> dict[str, Any]:
@@ -158,9 +252,17 @@ def create_backup_archive(
     global_real = os.path.realpath(global_data_dir)
     same_root = data_real == global_real
 
-    summary = summarize_user_data(data_dir, global_data_dir, backend_env_path)
+    summary = summarize_user_data(
+        data_dir,
+        global_data_dir,
+        backend_env_path,
+        modules_dir=modules_dir,
+        user_modules_dir=user_modules_dir,
+    )
     seen: set[str] = set()
-    skip_data_top = set() if include_logs else set(_SKIP_RELATIVE_DATA_DIRS)
+    # Archive custom modules uniformly under global/user_modules/ below so they
+    # aren't duplicated if user_modules/ already lives inside data_dir.
+    skip_data_top = {"user_modules"} if include_logs else (set(_SKIP_RELATIVE_DATA_DIRS) | {"user_modules"})
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -179,7 +281,23 @@ def create_backup_archive(
                 zf,
                 global_data_dir,
                 "global",
-                skip_top_dirs={"saves", "worlds", "characters", "lorebooks", "scenarios", "logs"},
+                skip_top_dirs={"saves", "worlds", "characters", "lorebooks", "scenarios", "logs", "user_modules"},
+                include_secrets=include_secrets,
+                seen_arcnames=seen,
+            )
+
+        # Archive custom / third-party modules under global/user_modules/<folder>/
+        # so both Python restore_backup_archive and Android's TermuxMigrationHelper
+        # unpack them cleanly into <global_data_dir>/user_modules/.
+        custom_mods = discover_custom_module_dirs(
+            global_data_dir, modules_dir=modules_dir, user_modules_dir=user_modules_dir
+        )
+        custom_mod_files = 0
+        for folder_name, mod_path in custom_mods:
+            custom_mod_files += _add_tree(
+                zf,
+                mod_path,
+                f"global/user_modules/{folder_name}",
                 include_secrets=include_secrets,
                 seen_arcnames=seen,
             )
@@ -202,7 +320,8 @@ def create_backup_archive(
             "created_at": datetime.now(timezone.utc).isoformat(),
             "includes_secrets": include_secrets,
             "includes_logs": include_logs,
-            "file_count": data_files + global_files,
+            "file_count": data_files + global_files + custom_mod_files,
+            "custom_modules": [folder for folder, _ in custom_mods],
             "summary": summary,
         }
         zf.writestr("backup_manifest.json", json.dumps(manifest, indent=2))
@@ -267,8 +386,8 @@ def restore_backup_archive(
                 continue
             if fname.startswith("data/"):
                 rel = fname[len("data/"):]
-                # Providers / modules_state live in global_data_dir when split.
-                if rel.startswith("providers/") or rel == "modules_state.json":
+                # Providers / modules_state / user_modules live in global_data_dir when split.
+                if rel.startswith(("providers/", "user_modules/")) or rel == "modules_state.json":
                     dest = _safe_target_path(global_data_dir, rel)
                 else:
                     dest = _safe_target_path(data_dir, rel)

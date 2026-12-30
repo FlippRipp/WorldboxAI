@@ -167,3 +167,117 @@ def test_migration_token_store_single_use_and_expiry():
     assert store.verify_and_consume(f"{code[:3]} {code[3:]}") is True
     assert store.verify_and_consume(code) is False
     assert store.status()["active"] is False
+
+
+def _min_manifest(mod_id: str, name: str, version: str = "1.0.0") -> str:
+    import json
+    return json.dumps({
+        "id": mod_id,
+        "name": name,
+        "version": version,
+        "dependencies": [],
+        "consumes": {"state": ["turn"], "module_data": [], "module_configs": [], "world_data": False},
+        "produces": {"module_data": False, "context_string": False, "messages": False},
+    })
+
+
+def test_registry_discovers_and_persists_user_modules(tmp_path):
+    from backend.engine.registry import ModuleRegistry
+
+    builtin_dir = tmp_path / "modules"
+    user_dir = tmp_path / "user_data" / "user_modules"
+    (builtin_dir / "wb_stock").mkdir(parents=True)
+    (builtin_dir / "wb_stock" / "manifest.json").write_text(
+        _min_manifest("wb_stock", "Stock"), encoding="utf-8"
+    )
+    (builtin_dir / "wb_stock" / "backend.py").write_text("X = 1\n", encoding="utf-8")
+
+    (user_dir / "my_custom").mkdir(parents=True)
+    (user_dir / "my_custom" / "manifest.json").write_text(
+        _min_manifest("my_custom", "Custom", "0.1.0"), encoding="utf-8"
+    )
+    (user_dir / "my_custom" / "backend.py").write_text("Y = 2\n", encoding="utf-8")
+    (user_dir / "my_custom" / "widget.jsx").write_text("export default () => null;\n", encoding="utf-8")
+
+    reg = ModuleRegistry(
+        str(builtin_dir),
+        state_path=str(tmp_path / "user_data" / "modules_state.json"),
+        user_modules_dir=str(user_dir),
+    )
+    reg.load_all_modules()
+
+    assert "wb_stock" in reg.loaded_modules
+    assert "my_custom" in reg.loaded_modules
+    assert reg.is_installed("my_custom") is True
+    assert reg.is_installed("wb_stock") is False
+
+    # JSX finder locates custom module in user_modules_dir.
+    found = jsx_compiler.find_module_dir(str(builtin_dir), "my_custom", extra_modules_dirs=[str(user_dir)])
+    assert found == str(user_dir / "my_custom")
+
+    # New zip installs land in user_modules_dir, leaving built-in modules/ untouched.
+    import io
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("wb_extra/manifest.json", _min_manifest("wb_extra", "Extra"))
+        zf.writestr("wb_extra/backend.py", "Z = 3\n")
+    reg.install_module_from_zip(buf.getvalue())
+    assert (user_dir / "wb_extra" / "backend.py").is_file()
+    assert not (builtin_dir / "wb_extra").exists()
+
+
+def test_backup_archive_transfers_custom_modules(tmp_path):
+    from backend.engine.registry import ModuleRegistry
+
+    src_data = tmp_path / "termux_data"
+    src_data.mkdir()
+    src_modules = tmp_path / "termux_modules"
+
+    # Stock built-in module (should NOT be copied into backup).
+    (src_modules / "wb_core_rpg").mkdir(parents=True)
+    (src_modules / "wb_core_rpg" / "manifest.json").write_text(
+        _min_manifest("core_rpg", "Core RPG"), encoding="utf-8"
+    )
+    (src_modules / "wb_core_rpg" / "backend.py").write_text("STOCK = True\n", encoding="utf-8")
+
+    # Custom user module installed in Termux's modules/ dir (MUST be transferred).
+    (src_modules / "my_magic_mod").mkdir(parents=True)
+    (src_modules / "my_magic_mod" / "manifest.json").write_text(
+        _min_manifest("my_magic_mod", "Magic Mod", "1.2.0"), encoding="utf-8"
+    )
+    (src_modules / "my_magic_mod" / "backend.py").write_text("MAGIC = 42\n", encoding="utf-8")
+    (src_modules / "my_magic_mod" / "widget.jsx").write_text("export default () => null;\n", encoding="utf-8")
+    (src_data / "modules_state.json").write_text(
+        '{"disabled": [], "installed": ["my_magic_mod"], "sources": {}}', encoding="utf-8"
+    )
+
+    summary = summarize_user_data(str(src_data), str(src_data), modules_dir=str(src_modules))
+    assert summary["custom_modules"] == 1
+
+    zip_path = str(tmp_path / "migration.zip")
+    manifest = create_backup_archive(
+        zip_path, str(src_data), str(src_data), modules_dir=str(src_modules)
+    )
+    assert manifest["custom_modules"] == ["my_magic_mod"]
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        assert "global/user_modules/my_magic_mod/manifest.json" in names
+        assert "global/user_modules/my_magic_mod/backend.py" in names
+        assert not any("wb_core_rpg" in n for n in names)
+
+    # Restore onto Android user_data and verify ModuleRegistry loads it from user_modules/.
+    android_user_data = tmp_path / "android_user_data"
+    android_builtin = tmp_path / "android_ota_release" / "modules"
+    android_builtin.mkdir(parents=True)
+
+    restore_backup_archive(zip_path, str(android_user_data), str(android_user_data))
+    reg = ModuleRegistry(
+        str(android_builtin),
+        state_path=str(android_user_data / "modules_state.json"),
+        user_modules_dir=str(android_user_data / "user_modules"),
+    )
+    reg.load_all_modules()
+    assert "my_magic_mod" in reg.loaded_modules
+    assert reg.is_installed("my_magic_mod") is True
+

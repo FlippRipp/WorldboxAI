@@ -103,8 +103,12 @@ class ManifestValidationError(ValueError):
     pass
 
 class ModuleRegistry:
-    def __init__(self, modules_dir: str, state_path: str = None):
+    def __init__(self, modules_dir: str, state_path: str = None, user_modules_dir: str = None):
         self.modules_dir = modules_dir
+        # Optional persistent directory for user-installed / migrated custom
+        # modules (e.g. filesDir/user_data/user_modules on Android) so they
+        # survive OTA swaps of the built-in modules directory.
+        self.user_modules_dir = user_modules_dir
         self.loaded_modules = {}
         # App-wide manager state. `state_path` (a JSON file) persists which
         # modules are disabled app-wide and which were installed through the
@@ -116,6 +120,15 @@ class ModuleRegistry:
         # recorded at install time so installed modules can be updated later.
         self._state = {"disabled": [], "installed": [], "sources": {}}
         self._load_state()
+
+    def all_modules_dirs(self) -> list[str]:
+        dirs = [self.modules_dir]
+        if self.user_modules_dir and os.path.abspath(self.user_modules_dir) != os.path.abspath(self.modules_dir):
+            dirs.append(self.user_modules_dir)
+        return dirs
+
+    def install_dir(self) -> str:
+        return self.user_modules_dir or self.modules_dir
 
     # ------------------------------------------------------------------
     # App-wide state persistence
@@ -159,25 +172,29 @@ class ModuleRegistry:
 
     def _discover_candidates(self) -> dict:
         candidates = {}
-        if not os.path.exists(self.modules_dir):
-            return candidates
-        for item in sorted(os.listdir(self.modules_dir)):
-            mod_path = os.path.join(self.modules_dir, item)
-            if os.path.isdir(mod_path):
-                manifest = self._read_manifest(mod_path, item)
-                if not manifest:
-                    continue
+        user_dir_abs = os.path.abspath(self.user_modules_dir) if self.user_modules_dir else None
+        for scan_dir in self.all_modules_dirs():
+            if not os.path.exists(scan_dir):
+                continue
+            is_user_dir = bool(user_dir_abs and os.path.abspath(scan_dir) == user_dir_abs)
+            for item in sorted(os.listdir(scan_dir)):
+                mod_path = os.path.join(scan_dir, item)
+                if os.path.isdir(mod_path):
+                    manifest = self._read_manifest(mod_path, item)
+                    if not manifest:
+                        continue
 
-                manifest_id = manifest["id"]
-                if manifest_id in candidates:
-                    logger.error(f"Duplicate module id '{manifest_id}' in {item}; skipping duplicate.")
-                    continue
+                    manifest_id = manifest["id"]
+                    if manifest_id in candidates:
+                        logger.error(f"Duplicate module id '{manifest_id}' in {item}; skipping duplicate.")
+                        continue
 
-                candidates[manifest_id] = {
-                    "mod_name": item,
-                    "path": mod_path,
-                    "manifest": manifest,
-                }
+                    candidates[manifest_id] = {
+                        "mod_name": item,
+                        "path": mod_path,
+                        "manifest": manifest,
+                        "user_installed": is_user_dir,
+                    }
         return candidates
 
     def load_all_modules(self):
@@ -185,18 +202,27 @@ class ModuleRegistry:
         self.load_errors = {}
         self.discovered = {}
 
-        if not os.path.exists(self.modules_dir):
+        if not any(os.path.exists(d) for d in self.all_modules_dirs()):
             logger.warning(f"Modules directory not found: {self.modules_dir}")
             return
 
         self.discovered = self._discover_candidates()
+
+        # Any module discovered inside user_modules_dir is user-installed
+        # (e.g. migrated from Termux or dropped into user_modules/).
+        state_changed = False
+        for mod_id, cand in self.discovered.items():
+            if cand.get("user_installed") and mod_id not in self._state["installed"]:
+                self._state["installed"].append(mod_id)
+                state_changed = True
 
         # Drop state entries whose folders vanished (manual deletion) so the
         # state file never accumulates ghosts.
         pruned_disabled = [m for m in self._state["disabled"] if m in self.discovered]
         pruned_installed = [m for m in self._state["installed"] if m in self.discovered]
         pruned_sources = {m: s for m, s in self._state["sources"].items() if m in self.discovered}
-        if (pruned_disabled != self._state["disabled"]
+        if (state_changed
+                or pruned_disabled != self._state["disabled"]
                 or pruned_installed != self._state["installed"]
                 or pruned_sources != self._state["sources"]):
             self._state["disabled"] = pruned_disabled
@@ -664,13 +690,14 @@ class ModuleRegistry:
                 raise ModuleManagerError(
                     f"Module '{mod_id}' already exists. Remove it first to reinstall.", status=409
                 )
-            dest = os.path.join(self.modules_dir, mod_id)
+            target_root = self.install_dir()
+            dest = os.path.join(target_root, mod_id)
             if os.path.exists(dest):
                 raise ModuleManagerError(
                     f"Folder '{mod_id}' already exists in the modules directory.", status=409
                 )
 
-            os.makedirs(self.modules_dir, exist_ok=True)
+            os.makedirs(target_root, exist_ok=True)
             shutil.copytree(root, dest)
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)

@@ -47,26 +47,37 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
-def find_module_dir(modules_dir: str, mod_id: str) -> Optional[str]:
+def find_module_dir(
+    modules_dir: str,
+    mod_id: str,
+    extra_modules_dirs: Optional[list[str]] = None,
+) -> Optional[str]:
     """Locate the on-disk directory for `mod_id`, matching `get_module_jsx`."""
-    if not os.path.isdir(modules_dir):
-        return None
-    for item in os.listdir(modules_dir):
-        candidate = os.path.join(modules_dir, item)
-        if not os.path.isdir(candidate):
+    search_dirs = [modules_dir]
+    if extra_modules_dirs:
+        for d in extra_modules_dirs:
+            if d and d not in search_dirs:
+                search_dirs.append(d)
+
+    for root in search_dirs:
+        if not root or not os.path.isdir(root):
             continue
-        manifest_path = os.path.join(candidate, "manifest.json")
-        if os.path.exists(manifest_path):
-            try:
-                with open(manifest_path, "r", encoding="utf-8") as f:
-                    manifest = json.load(f)
-                if manifest.get("id") == mod_id:
-                    return candidate
-            except Exception:
-                pass
-        base = os.path.basename(candidate)
-        if base == mod_id or base.replace("wb_", "") == mod_id:
-            return candidate
+        for item in os.listdir(root):
+            candidate = os.path.join(root, item)
+            if not os.path.isdir(candidate):
+                continue
+            manifest_path = os.path.join(candidate, "manifest.json")
+            if os.path.exists(manifest_path):
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as f:
+                        manifest = json.load(f)
+                    if manifest.get("id") == mod_id:
+                        return candidate
+                except Exception:
+                    pass
+            base = os.path.basename(candidate)
+            if base == mod_id or base.replace("wb_", "") == mod_id:
+                return candidate
     return None
 
 
@@ -138,6 +149,7 @@ def build_widget_bundle(
     base_dir: str,
     mod_id: str,
     entry_file: str = "widget.jsx",
+    extra_modules_dirs: Optional[list[str]] = None,
 ) -> tuple[str, dict[str, Any]]:
     """Collect and compile `entry_file` and its relative imports for `mod_id`.
 
@@ -147,7 +159,7 @@ def build_widget_bundle(
     if ".." in entry_file or "\\" in entry_file or entry_file.startswith("/"):
         raise FileNotFoundError("Invalid entry filename.")
 
-    mod_dir = find_module_dir(modules_dir, mod_id)
+    mod_dir = find_module_dir(modules_dir, mod_id, extra_modules_dirs=extra_modules_dirs)
     if not mod_dir:
         raise FileNotFoundError(f"Module {mod_id} not found.")
 
