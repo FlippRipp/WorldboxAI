@@ -3,6 +3,7 @@ import { api } from './lib/api';
 import { appendImportedBlocks } from './lib/promptImport';
 import { useBackTrap } from './hooks/useBackNavigation';
 import STImportReport from './components/STImportReport';
+import PromptPresetBar from './components/PromptPresets/PromptPresetBar';
 
 const BLOCK_TYPES = ['static_text', 'engine_context', 'world_context', 'character_context', 'story_summary', 'module_prompt', 'chat_history'];
 const ROLES = ['system', 'user', 'assistant'];
@@ -458,11 +459,150 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
   const [foldSaving, setFoldSaving] = useState(false);
   const [cacheDynamicBottom, setCacheDynamicBottom] = useState(false);
   const [cacheDynamicSaving, setCacheDynamicSaving] = useState(false);
+  const [presets, setPresets] = useState([]);
+  const [activePresetId, setActivePresetId] = useState('');
+  const [activeProvider, setActiveProvider] = useState('');
+  const [currentStorytellerModel, setCurrentStorytellerModel] = useState('');
+  const [presetBusy, setPresetBusy] = useState(false);
   const importFileRef = useRef(null);
   const stImportRef = useRef(null);
   const addMenuRef = useRef(null);
   const actionsRef = useRef(null);
   const toolsRef = useRef(null);
+
+  const loadPresets = async () => {
+    try {
+      const data = await api.getPromptPresets();
+      setPresets(data.presets || []);
+      setActivePresetId(data.active_preset_id || '');
+      setActiveProvider(data.active_provider || '');
+      setCurrentStorytellerModel(data.current_storyteller_model || '');
+    } catch { /* leave as-is */ }
+  };
+
+  const applyPresetResponse = async (data, activePresetOverride = null) => {
+    if (Array.isArray(data?.presets)) setPresets(data.presets);
+    if (data?.active_preset_id !== undefined) setActivePresetId(data.active_preset_id || '');
+    if (data?.active_provider !== undefined) setActiveProvider(data.active_provider || '');
+    if (data?.current_storyteller_model !== undefined) {
+      setCurrentStorytellerModel(data.current_storyteller_model || '');
+    }
+    const preset = activePresetOverride || data?.preset || data?.active_preset;
+    if (preset) {
+      setDraft(cloneBlocks(preset.prompt_pipeline || []));
+      setContinueText(preset.continue_prompt ?? '');
+      setContinueDirty(false);
+      const settings = preset.settings || {};
+      setStrictPostProcessing(Boolean(settings.strict_post_processing));
+      setFoldUserInput(Boolean(settings.fold_user_input_into_assistant));
+      setCacheDynamicBottom(Boolean(settings.cache_dynamic_state_bottom));
+      setHasUnsavedChanges(false);
+      setPreview(null);
+      setError('');
+    }
+    if (onRefresh) {
+      try {
+        await onRefresh();
+      } catch { /* ignore refresh failure */ }
+    }
+  };
+
+  const handleSwitchPreset = async (targetPresetId, { saveCurrent = false } = {}) => {
+    setPresetBusy(true);
+    setError('');
+    try {
+      if (saveCurrent && activePresetId) {
+        await api.updatePromptPreset(activePresetId, {
+          prompt_pipeline: draft,
+          continue_prompt: continueText,
+          settings: {
+            strict_post_processing: strictPostProcessing,
+            fold_user_input_into_assistant: foldUserInput,
+            cache_dynamic_state_bottom: cacheDynamicBottom,
+          },
+        });
+      }
+      const data = await api.activatePromptPreset(targetPresetId);
+      await applyPresetResponse(data);
+    } catch (err) {
+      setError(err.message || 'Failed to switch prompt preset.');
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const handleCreatePreset = async ({ name, fromCurrent = true, linkCurrentModel = false }) => {
+    setPresetBusy(true);
+    setError('');
+    try {
+      const payload = {
+        name,
+        activate: true,
+        linked_models: linkCurrentModel && currentStorytellerModel ? [currentStorytellerModel] : [],
+      };
+      if (fromCurrent) {
+        payload.prompt_pipeline = draft;
+        payload.continue_prompt = continueText;
+        payload.settings = {
+          strict_post_processing: strictPostProcessing,
+          fold_user_input_into_assistant: foldUserInput,
+          cache_dynamic_state_bottom: cacheDynamicBottom,
+        };
+      }
+      const data = await api.createPromptPreset(payload);
+      await applyPresetResponse(data);
+    } catch (err) {
+      setError(err.message || 'Failed to create prompt preset.');
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const handleRenamePreset = async (presetId, newName) => {
+    setPresetBusy(true);
+    setError('');
+    try {
+      const data = await api.updatePromptPreset(presetId, { name: newName });
+      if (Array.isArray(data?.presets)) setPresets(data.presets);
+    } catch (err) {
+      setError(err.message || 'Failed to rename prompt preset.');
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const handleDeletePreset = async (presetId) => {
+    setPresetBusy(true);
+    setError('');
+    try {
+      const data = await api.deletePromptPreset(presetId);
+      if (data.active_changed) {
+        await applyPresetResponse(data, data.active_preset);
+      } else {
+        if (Array.isArray(data?.presets)) setPresets(data.presets);
+        if (data?.active_preset_id !== undefined) setActivePresetId(data.active_preset_id || '');
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to delete prompt preset.');
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const handleUpdateLinkedModels = async (presetId, linkedModels) => {
+    setError('');
+    try {
+      const data = await api.updatePromptPreset(presetId, { linked_models: linkedModels });
+      if (Array.isArray(data?.presets)) setPresets(data.presets);
+      if (data?.active_provider !== undefined) setActiveProvider(data.active_provider || '');
+      if (data?.current_storyteller_model !== undefined) {
+        setCurrentStorytellerModel(data.current_storyteller_model || '');
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to update linked models.');
+      throw err;
+    }
+  };
 
   const loadTemplates = async () => {
     try {
@@ -609,6 +749,7 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
       loadDefaults();
       loadContinuePrompt();
       loadPromptSettings();
+      loadPresets();
     }
   }, [isOpen]);
 
@@ -816,7 +957,13 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
     setError('');
     try {
       await onSave(draft);
+      if (continueDirty) {
+        const cont = await api.updateContinuePrompt(continueText);
+        setContinueText(cont.text ?? continueText);
+        setContinueDirty(false);
+      }
       setHasUnsavedChanges(false);
+      await loadPresets();
     } catch (err) {
       setError(err.message || 'Failed to save prompt pipeline.');
     } finally {
@@ -855,6 +1002,7 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
       setDraft(cloneBlocks(pipeline));
       setHasUnsavedChanges(false);
       setPreview(null);
+      await loadPresets();
     } catch (err) {
       setError(err.message || 'Failed to reset pipeline.');
     }
@@ -866,9 +1014,35 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'prompt_pipeline_export.json';
+    const activePreset = presets.find((p) => p.id === activePresetId);
+    const slug = (activePreset?.name || 'pipeline').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+    a.download = `prompt_${slug || 'pipeline'}_export.json`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleSaveSTAsPreset = async () => {
+    if (!importReport?.blocks?.length) return;
+    const rawName = (importReport.fileName || 'SillyTavern Preset').replace(/\.json$/i, '').trim() || 'SillyTavern Preset';
+    const baseBlocks = defaults.length > 0 ? cloneBlocks(defaults) : [];
+    const mergedPipeline = appendImportedBlocks(baseBlocks, cloneBlocks(importReport.blocks));
+    setPresetBusy(true);
+    setError('');
+    try {
+      const data = await api.createPromptPreset({
+        name: rawName,
+        prompt_pipeline: mergedPipeline,
+        activate: true,
+      });
+      await applyPresetResponse(data);
+      setImportReport((report) => (report ? { ...report, applied: true } : report));
+      setShowImportReport(false);
+      setActiveTab('pipeline');
+    } catch (err) {
+      setError(err.message || 'Failed to save SillyTavern import as preset.');
+    } finally {
+      setPresetBusy(false);
+    }
   };
 
   const handleImport = (e) => {
@@ -973,6 +1147,20 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
             )}
           </div>
         </div>
+
+        <PromptPresetBar
+          presets={presets}
+          activePresetId={activePresetId}
+          activeProvider={activeProvider}
+          currentStorytellerModel={currentStorytellerModel}
+          hasUnsavedChanges={hasUnsavedChanges || continueDirty}
+          busy={presetBusy || isSaving}
+          onSwitchPreset={handleSwitchPreset}
+          onCreatePreset={handleCreatePreset}
+          onRenamePreset={handleRenamePreset}
+          onDeletePreset={handleDeletePreset}
+          onUpdateLinkedModels={handleUpdateLinkedModels}
+        />
 
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain xl:overflow-hidden p-3 sm:p-4 flex flex-col xl:grid xl:grid-cols-[minmax(0,1fr)_320px] gap-3 sm:gap-4">
           <div className="shrink-0 xl:min-h-0 xl:overflow-y-auto space-y-4 min-w-0 xl:pr-1">
@@ -1422,13 +1610,20 @@ export default function PromptStudio({ isOpen, onClose, modules, promptPipeline,
         onSetEditingBlock={setEditingBlock}
       />
 
-      {showImportReport && importReport && <STImportReport report={importReport} onClose={() => setShowImportReport(false)} onAdd={() => {
-        setDraft((prev) => appendImportedBlocks(prev, cloneBlocks(importReport.blocks)));
-        setHasUnsavedChanges(true);
-        setImportReport((report) => ({ ...report, applied: true }));
-        setShowImportReport(false);
-        setActiveTab('pipeline');
-      }} />}
+      {showImportReport && importReport && (
+        <STImportReport
+          report={importReport}
+          onClose={() => setShowImportReport(false)}
+          onSaveAsPreset={handleSaveSTAsPreset}
+          onAdd={() => {
+            setDraft((prev) => appendImportedBlocks(prev, cloneBlocks(importReport.blocks)));
+            setHasUnsavedChanges(true);
+            setImportReport((report) => ({ ...report, applied: true }));
+            setShowImportReport(false);
+            setActiveTab('pipeline');
+          }}
+        />
+      )}
 
       {showCloseConfirm && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60" role="dialog" aria-modal="true">

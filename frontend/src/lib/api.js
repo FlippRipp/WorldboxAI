@@ -128,6 +128,13 @@ export const api = {
   updateContinuePrompt: (text) => request('/api/continue-prompt', { method: 'PUT', body: JSON.stringify({ text }) }),
   resetContinuePrompt:  () => request('/api/continue-prompt/reset', { method: 'POST' }),
 
+  // Prompt presets (saved Prompt Studio configurations + storyteller model links)
+  getPromptPresets:       () => request('/api/prompt-presets'),
+  createPromptPreset:     (payload) => request('/api/prompt-presets', { method: 'POST', body: JSON.stringify(payload) }),
+  updatePromptPreset:     (presetId, patch) => request(`/api/prompt-presets/${presetId}`, { method: 'PUT', body: JSON.stringify(patch) }),
+  activatePromptPreset:   (presetId) => request(`/api/prompt-presets/${presetId}/activate`, { method: 'POST' }),
+  deletePromptPreset:     (presetId) => request(`/api/prompt-presets/${presetId}`, { method: 'DELETE' }),
+
   // UI theme (global, server-persisted)
   getTheme:                   () => request('/api/theme'),
   updateTheme:                (theme) => request('/api/theme', { method: 'PUT', body: JSON.stringify(theme) }),

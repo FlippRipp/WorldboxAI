@@ -23,6 +23,7 @@ from backend.engine.lorebook import LorebookStore, make_story_entry, patch_story
 from backend.engine.memory import embed_texts_batch
 from backend.engine.provider_manager import ProviderManager
 from backend.engine.prompt_library import PromptLibrary, get_default_library_path
+from backend.engine.prompt_presets import PromptPresetStore, PRESET_SETTING_KEYS, canonical_model_id
 from backend.engine.prompt_pipeline import AVAILABLE_MACROS, default_prompt_pipeline, ALLOWED_ROLES, ALLOWED_PLACEMENTS, ALLOWED_BLOCK_TYPES, DEFAULT_CONTINUE_PROMPT
 from backend.engine.st_importer import SillyTavernImporter
 from backend.engine.theme_store import ThemeStore
@@ -110,6 +111,10 @@ session_manager = GameSessionManager(data_dir, settings=backend_settings)
 engine.set_memory_path(session_manager.get_memory_path())
 
 prompt_library = PromptLibrary(get_default_library_path())
+prompt_preset_store = PromptPresetStore(
+    data_dir,
+    normalize_pipeline=session_manager.prompt_compiler.normalize_pipeline,
+)
 st_importer = SillyTavernImporter()
 scenario_store = ScenarioStore(data_dir)
 lorebook_store = LorebookStore(data_dir)
@@ -871,6 +876,7 @@ async def get_prompt_pipeline():
 async def update_prompt_pipeline(request: PromptPipelineRequest):
     try:
         state = session_manager.update_prompt_pipeline(request.prompt_pipeline)
+        prompt_preset_store.sync_active_fields(prompt_pipeline=state.get("prompt_pipeline", []))
         return {
             "session": session_manager.get_status(),
             "prompt_pipeline": state.get("prompt_pipeline", []),
@@ -894,6 +900,7 @@ async def preview_prompt_pipeline(request: PromptPipelineRequest):
 async def reset_prompt_pipeline():
     try:
         state = session_manager.update_prompt_pipeline(default_prompt_pipeline())
+        prompt_preset_store.sync_active_fields(prompt_pipeline=state.get("prompt_pipeline", []))
         return {
             "session": session_manager.get_status(),
             "prompt_pipeline": state.get("prompt_pipeline", []),
@@ -923,6 +930,7 @@ async def update_global_prompt_pipeline(request: GlobalPromptPipelineRequest):
         # Apply to the live session immediately so the currently-loaded story
         # uses the updated pipeline without needing a reload.
         session_manager.state["prompt_pipeline"] = normalized
+        prompt_preset_store.sync_active_fields(prompt_pipeline=normalized)
         return {"prompt_pipeline": normalized}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -931,9 +939,11 @@ async def update_global_prompt_pipeline(request: GlobalPromptPipelineRequest):
 @app.post("/api/global-prompt-pipeline/reset")
 async def reset_global_prompt_pipeline():
     defaults = default_prompt_pipeline()
-    session_manager.save_manager.save_global_prompt_pipeline(defaults)
-    session_manager.state["prompt_pipeline"] = session_manager.prompt_compiler.normalize_pipeline(defaults)
-    return {"prompt_pipeline": defaults}
+    normalized = session_manager.prompt_compiler.normalize_pipeline(defaults)
+    session_manager.save_manager.save_global_prompt_pipeline(normalized)
+    session_manager.state["prompt_pipeline"] = normalized
+    prompt_preset_store.sync_active_fields(prompt_pipeline=normalized)
+    return {"prompt_pipeline": normalized}
 
 
 class ContinuePromptRequest(BaseModel):
@@ -952,13 +962,204 @@ async def get_continue_prompt():
 @app.put("/api/continue-prompt")
 async def update_continue_prompt(request: ContinuePromptRequest):
     text = session_manager.update_continue_prompt(request.text)
+    prompt_preset_store.sync_active_fields(continue_prompt=text)
     return {"text": text}
 
 
 @app.post("/api/continue-prompt/reset")
 async def reset_continue_prompt():
     text = session_manager.update_continue_prompt(DEFAULT_CONTINUE_PROMPT)
+    prompt_preset_store.sync_active_fields(continue_prompt=text)
     return {"text": text}
+
+
+# ── Prompt Presets (saved full Prompt Studio configs + storyteller model links) ──
+
+def _current_prompt_preset_settings() -> dict[str, bool]:
+    return {
+        short_key: bool(backend_settings.get(full_key))
+        for short_key, full_key in PRESET_SETTING_KEYS.items()
+    }
+
+
+def _ensure_prompt_presets_initialized() -> dict:
+    return prompt_preset_store.ensure_initialized(
+        current_pipeline=session_manager.save_manager.load_global_prompt_pipeline(),
+        current_continue_prompt=session_manager.save_manager.load_continue_prompt(),
+        current_settings=_current_prompt_preset_settings(),
+    )
+
+
+async def _apply_prompt_preset(preset: dict) -> dict:
+    """Apply a preset's pipeline, continue prompt, and Prompt Studio toggles live."""
+    normalized = session_manager.prompt_compiler.normalize_pipeline(preset.get("prompt_pipeline", []))
+    session_manager.save_manager.save_global_prompt_pipeline(normalized)
+    session_manager.state["prompt_pipeline"] = normalized
+    continue_text = session_manager.update_continue_prompt(
+        preset.get("continue_prompt", DEFAULT_CONTINUE_PROMPT)
+    )
+    preset_settings = preset.get("settings") or {}
+    setting_updates = {
+        full_key: bool(preset_settings.get(short_key, False))
+        for short_key, full_key in PRESET_SETTING_KEYS.items()
+    }
+    await backend_settings.update(setting_updates, scope="global")
+    return {
+        **preset,
+        "prompt_pipeline": normalized,
+        "continue_prompt": continue_text,
+    }
+
+
+def _active_storyteller_context() -> dict[str, str]:
+    pid = provider_manager.get_active()
+    cfg = provider_manager.get_config(pid)
+    return {
+        "active_provider": pid,
+        "current_storyteller_model": str(cfg.get("storyteller_model") or "").strip(),
+    }
+
+
+async def _maybe_switch_preset_for_storyteller(previous_model: str, new_model: str) -> Optional[dict]:
+    """Auto-activate a linked prompt preset when the active storyteller model changes.
+
+    Only runs for storyteller_model changes (never fallback, reader, embedding, or fast models).
+    """
+    if not prompt_preset_store._path().exists():
+        return None
+    new_canon = canonical_model_id(new_model)
+    prev_canon = canonical_model_id(previous_model)
+    if not new_canon or new_canon == prev_canon:
+        return None
+    matched = prompt_preset_store.find_preset_for_model(new_model)
+    if matched is None:
+        return None
+    active = prompt_preset_store.get_active()
+    if matched["id"] == active["id"]:
+        return None
+    activated = prompt_preset_store.activate_preset(matched["id"])
+    await _apply_prompt_preset(activated)
+    return {"id": activated["id"], "name": activated["name"]}
+
+
+class PromptPresetCreateRequest(BaseModel):
+    name: str
+    duplicate_from: Optional[str] = None
+    prompt_pipeline: Optional[list[dict]] = None
+    continue_prompt: Optional[str] = None
+    settings: Optional[dict[str, Any]] = None
+    linked_models: Optional[list[str]] = None
+    activate: bool = True
+
+
+class PromptPresetUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    prompt_pipeline: Optional[list[dict]] = None
+    continue_prompt: Optional[str] = None
+    settings: Optional[dict[str, Any]] = None
+    linked_models: Optional[list[str]] = None
+
+
+@app.get("/api/prompt-presets")
+async def list_prompt_presets():
+    state = _ensure_prompt_presets_initialized()
+    return {
+        **state,
+        **_active_storyteller_context(),
+    }
+
+
+@app.post("/api/prompt-presets")
+async def create_prompt_preset(request: PromptPresetCreateRequest):
+    try:
+        _ensure_prompt_presets_initialized()
+        preset = prompt_preset_store.create_preset(
+            request.name,
+            prompt_pipeline=request.prompt_pipeline,
+            continue_prompt=request.continue_prompt,
+            settings=request.settings,
+            linked_models=request.linked_models,
+            duplicate_from=request.duplicate_from,
+            activate=request.activate,
+        )
+        if request.activate:
+            preset = await _apply_prompt_preset(preset)
+        state = prompt_preset_store.list_state()
+        return {
+            **state,
+            "preset": preset,
+            **_active_storyteller_context(),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/api/prompt-presets/{preset_id}")
+async def update_prompt_preset(preset_id: str, request: PromptPresetUpdateRequest):
+    try:
+        _ensure_prompt_presets_initialized()
+        preset = prompt_preset_store.update_preset(
+            preset_id,
+            name=request.name,
+            prompt_pipeline=request.prompt_pipeline,
+            continue_prompt=request.continue_prompt,
+            settings=request.settings,
+            linked_models=request.linked_models,
+        )
+        state = prompt_preset_store.list_state()
+        if state["active_preset_id"] == preset_id and (
+            request.prompt_pipeline is not None
+            or request.continue_prompt is not None
+            or request.settings is not None
+        ):
+            preset = await _apply_prompt_preset(preset)
+            state = prompt_preset_store.list_state()
+        return {
+            **state,
+            "preset": preset,
+            **_active_storyteller_context(),
+        }
+    except ValueError as exc:
+        detail = str(exc)
+        status = 404 if "not found" in detail.lower() else 400
+        raise HTTPException(status_code=status, detail=detail)
+
+
+@app.post("/api/prompt-presets/{preset_id}/activate")
+async def activate_prompt_preset(preset_id: str):
+    try:
+        _ensure_prompt_presets_initialized()
+        preset = prompt_preset_store.activate_preset(preset_id)
+        preset = await _apply_prompt_preset(preset)
+        state = prompt_preset_store.list_state()
+        return {
+            **state,
+            "preset": preset,
+            **_active_storyteller_context(),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.delete("/api/prompt-presets/{preset_id}")
+async def delete_prompt_preset(preset_id: str):
+    try:
+        _ensure_prompt_presets_initialized()
+        result = prompt_preset_store.delete_preset(preset_id)
+        if result["active_changed"]:
+            await _apply_prompt_preset(result["active_preset"])
+        state = prompt_preset_store.list_state()
+        return {
+            **state,
+            "deleted_id": result["deleted_id"],
+            "active_changed": result["active_changed"],
+            "active_preset": result["active_preset"],
+            **_active_storyteller_context(),
+        }
+    except ValueError as exc:
+        detail = str(exc)
+        status = 404 if "not found" in detail.lower() else 400
+        raise HTTPException(status_code=status, detail=detail)
 
 
 @app.get("/api/theme")
@@ -1455,6 +1656,8 @@ async def get_settings(scope: str = "story"):
 async def update_settings(request: SettingsUpdateRequest):
     try:
         result = await session_manager.update_settings(request.settings, scope=request.scope)
+        if request.scope == "global" and request.settings:
+            prompt_preset_store.sync_active_fields(settings_patch=request.settings)
         return {"settings": result}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -3038,8 +3241,19 @@ async def set_active_provider(body: dict):
     if not provider_id:
         raise HTTPException(status_code=400, detail="provider_id is required")
     try:
+        prev_active = provider_manager.get_active()
+        prev_storyteller = str(provider_manager.get_config(prev_active).get("storyteller_model") or "")
         provider_manager.set_active(provider_id)
-        return {"active": provider_manager.get_active(), "config": provider_manager.get_config(provider_id)}
+        new_cfg = provider_manager.get_config(provider_id)
+        switched = await _maybe_switch_preset_for_storyteller(
+            prev_storyteller,
+            str(new_cfg.get("storyteller_model") or ""),
+        )
+        return {
+            "active": provider_manager.get_active(),
+            "config": new_cfg,
+            "switched_prompt_preset": switched,
+        }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -3057,8 +3271,27 @@ async def update_provider_config(provider_id: str, request: ProviderUpdateReques
     if chat_hub.turn_running():
         raise HTTPException(status_code=409, detail="Wait for the current operation to finish.")
     try:
+        is_active = provider_id == provider_manager.get_active()
+        prev_storyteller = (
+            str(provider_manager.get_config(provider_id).get("storyteller_model") or "")
+            if is_active
+            else ""
+        )
         provider_manager.save_config(provider_id, request.config)
-        return {"id": provider_id, "config": provider_manager.get_config(provider_id)}
+        new_cfg = provider_manager.get_config(provider_id)
+        switched = (
+            await _maybe_switch_preset_for_storyteller(
+                prev_storyteller,
+                str(new_cfg.get("storyteller_model") or ""),
+            )
+            if is_active
+            else None
+        )
+        return {
+            "id": provider_id,
+            "config": new_cfg,
+            "switched_prompt_preset": switched,
+        }
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -3092,8 +3325,26 @@ async def fetch_provider_endpoints(provider_id: str, model: str):
 @app.post("/api/providers/{provider_id}/preset")
 async def apply_provider_preset(provider_id: str, request: PresetApplyRequest):
     try:
+        is_active = provider_id == provider_manager.get_active()
+        prev_storyteller = (
+            str(provider_manager.get_config(provider_id).get("storyteller_model") or "")
+            if is_active
+            else ""
+        )
         config = provider_manager.apply_preset(provider_id, request.preset)
-        return {"id": provider_id, "config": config}
+        switched = (
+            await _maybe_switch_preset_for_storyteller(
+                prev_storyteller,
+                str(config.get("storyteller_model") or ""),
+            )
+            if is_active
+            else None
+        )
+        return {
+            "id": provider_id,
+            "config": config,
+            "switched_prompt_preset": switched,
+        }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

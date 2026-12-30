@@ -144,6 +144,7 @@ export default function ModelSettings({ onBack, embedded = false }) {
   const [foldSaving, setFoldSaving] = useState(false);
   const [cacheDynamicBottom, setCacheDynamicBottom] = useState(false);
   const [cacheDynamicSaving, setCacheDynamicSaving] = useState(false);
+  const [switchedPresetNotice, setSwitchedPresetNotice] = useState(null);
   const endpointRequests = useRef(new Map());
 
   const fetchUpstreamProviders = useCallback((model, refresh = false) => {
@@ -181,26 +182,24 @@ export default function ModelSettings({ onBack, embedded = false }) {
 
   useEffect(() => { loadProviders(); }, [loadProviders]);
 
-  useEffect(() => {
-    let cancelled = false;
-    api.getSettings('global')
-      .then((data) => {
-        if (cancelled) return;
-        for (const items of Object.values(data?.settings || {})) {
-          for (const s of items || []) {
-            if (s.key === 'prompt.strict_post_processing') {
-              setStrictPostProcessing(Boolean(s.value ?? s.default));
-            } else if (s.key === 'prompt.fold_user_input_into_assistant') {
-              setFoldUserInput(Boolean(s.value ?? s.default));
-            } else if (s.key === 'prompt.cache_dynamic_state_bottom') {
-              setCacheDynamicBottom(Boolean(s.value ?? s.default));
-            }
+  const loadPromptSettings = useCallback(async () => {
+    try {
+      const data = await api.getSettings('global');
+      for (const items of Object.values(data?.settings || {})) {
+        for (const s of items || []) {
+          if (s.key === 'prompt.strict_post_processing') {
+            setStrictPostProcessing(Boolean(s.value ?? s.default));
+          } else if (s.key === 'prompt.fold_user_input_into_assistant') {
+            setFoldUserInput(Boolean(s.value ?? s.default));
+          } else if (s.key === 'prompt.cache_dynamic_state_bottom') {
+            setCacheDynamicBottom(Boolean(s.value ?? s.default));
           }
         }
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
+      }
+    } catch { /* ignore */ }
   }, []);
+
+  useEffect(() => { loadPromptSettings(); }, [loadPromptSettings]);
 
   const handleToggleStrictPostProcessing = useCallback(async (_key, nextVal) => {
     setStrictPostProcessing((prev) => {
@@ -315,16 +314,25 @@ export default function ModelSettings({ onBack, embedded = false }) {
     setTestResult(null);
   }, [selectedId]);
 
+  const handlePresetSwitchNotice = useCallback(async (switched) => {
+    if (!switched?.name) return;
+    setSwitchedPresetNotice(switched);
+    await loadPromptSettings();
+  }, [loadPromptSettings]);
+
   const handleSave = useCallback(async () => {
     if (!selectedId) return;
     setSaving(true);
     try {
-      await api.updateProviderConfig(selectedId, config);
+      const data = await api.updateProviderConfig(selectedId, config);
+      if (data?.switched_prompt_preset) {
+        await handlePresetSwitchNotice(data.switched_prompt_preset);
+      }
     } catch (e) {
       console.error('Failed to save config:', e);
     }
     setSaving(false);
-  }, [selectedId, config]);
+  }, [selectedId, config, handlePresetSwitchNotice]);
 
   const handleFieldChange = useCallback((key, value) => {
     setConfig((prev) => ({ ...prev, [key]: value }));
@@ -355,10 +363,13 @@ export default function ModelSettings({ onBack, embedded = false }) {
         setKeyLocked(false);
         setKeyValue('');
       }
+      if (data?.switched_prompt_preset) {
+        await handlePresetSwitchNotice(data.switched_prompt_preset);
+      }
     } catch (e) {
       console.error('Failed to set active provider:', e);
     }
-  }, [showConfirmProvider]);
+  }, [showConfirmProvider, handlePresetSwitchNotice]);
 
   const handleApplyPreset = useCallback(async (presetLabel) => {
     if (!selectedId) return;
@@ -366,14 +377,20 @@ export default function ModelSettings({ onBack, embedded = false }) {
     try {
       const data = await api.applyProviderPreset(selectedId, presetLabel);
       setConfig(data.config || {});
+      if (data?.switched_prompt_preset) {
+        await handlePresetSwitchNotice(data.switched_prompt_preset);
+      }
       if (selectedId === activeId) {
-        await api.setActiveProvider(selectedId);
+        const activeData = await api.setActiveProvider(selectedId);
+        if (activeData?.switched_prompt_preset) {
+          await handlePresetSwitchNotice(activeData.switched_prompt_preset);
+        }
       }
     } catch (e) {
       console.error('Failed to apply preset:', e);
     }
     setSaving(false);
-  }, [selectedId, activeId]);
+  }, [selectedId, activeId, handlePresetSwitchNotice]);
 
   const pdef = providers.find(p => p.id === selectedId) || {};
   const fields = pdef.fields || {};
@@ -403,6 +420,24 @@ export default function ModelSettings({ onBack, embedded = false }) {
         {!embedded && <h2 className="text-2xl font-bold text-gray-100 mb-6">Model Settings</h2>}
 
         <JevSettings activeProvider={activeId} />
+
+        {switchedPresetNotice && (
+          <div
+            role="status"
+            className="mb-4 px-4 py-2.5 rounded-lg bg-purple-950/60 border border-purple-700/60 text-purple-200 text-sm flex items-center justify-between gap-3"
+          >
+            <span>
+              Prompt preset switched to <strong className="text-white">{switchedPresetNotice.name}</strong> for this storyteller model.
+            </span>
+            <button
+              onClick={() => setSwitchedPresetNotice(null)}
+              className="text-purple-300 hover:text-white text-xs px-2 py-1 rounded hover:bg-purple-800/50 transition-colors shrink-0"
+              aria-label="Dismiss prompt preset switch notice"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         {/* Prompt Compatibility & Caching (applies globally across providers) */}
         <div className="mb-6 p-4 rounded-xl bg-gray-800/50 border border-gray-700 space-y-3">

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 
-export default function STImportReport({ report, onAdd, onClose }) {
+export default function STImportReport({ report, onAdd, onSaveAsPreset, onClose }) {
   const closeRef = useRef(null);
   useEffect(() => {
     const previousFocus = document.activeElement;
@@ -53,8 +53,13 @@ export default function STImportReport({ report, onAdd, onClose }) {
             <ul className="mt-2 space-y-2 text-gray-400">{stats.skipped_ids.map((item, index) => <li key={index} className="break-words">{item.name || item.id}: {item.reason}</li>)}</ul>
           </details>}
         </div>
-        <div className="shrink-0 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-gray-700 flex gap-2 justify-end">
+        <div className="shrink-0 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-gray-700 flex flex-wrap gap-2 justify-end">
           <button onClick={onClose} className="min-h-11 px-4 rounded bg-gray-700 hover:bg-gray-600">{report.applied ? 'Close' : 'Cancel'}</button>
+          {!report.applied && onSaveAsPreset && (
+            <button onClick={onSaveAsPreset} disabled={!report.blocks?.length} className="min-h-11 px-4 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white">
+              Save as New Preset
+            </button>
+          )}
           {!report.applied && <button onClick={onAdd} disabled={!report.blocks?.length} className="min-h-11 px-4 rounded bg-purple-600 hover:bg-purple-500 disabled:opacity-40">Add {report.blocks?.length || 0} blocks</button>}
         </div>
       </div>
